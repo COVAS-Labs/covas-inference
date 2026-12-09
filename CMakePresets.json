@@ -1,0 +1,81 @@
+{
+  "version": 4,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "vulkan",
+      "displayName": "Vulkan GPU (Release)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/vulkan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "GGML_VULKAN": "ON",
+        "COVAS_AUTO_VULKAN": "OFF",
+        "COVAS_BUILD_PYTHON": "OFF",
+        "COVAS_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "cpu",
+      "displayName": "CPU Only (Release)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cpu",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "GGML_VULKAN": "OFF",
+        "COVAS_AUTO_VULKAN": "OFF",
+        "COVAS_BUILD_PYTHON": "OFF",
+        "COVAS_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "rocm",
+      "displayName": "AMD ROCm / HIP (Release)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/rocm",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "GGML_HIP": "ON",
+        "AMDGPU_TARGETS": "gfx1030",
+        "COVAS_AUTO_VULKAN": "OFF",
+        "COVAS_BUILD_PYTHON": "OFF",
+        "COVAS_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "cuda",
+      "displayName": "NVIDIA CUDA (Release)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cuda",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "GGML_CUDA": "ON",
+        "COVAS_AUTO_VULKAN": "OFF",
+        "COVAS_BUILD_PYTHON": "OFF",
+        "COVAS_BUILD_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "vulkan",
+      "configurePreset": "vulkan"
+    },
+    {
+      "name": "cpu",
+      "configurePreset": "cpu"
+    },
+    {
+      "name": "rocm",
+      "configurePreset": "rocm"
+    },
+    {
+      "name": "cuda",
+      "configurePreset": "cuda"
+    }
+  ]
+}

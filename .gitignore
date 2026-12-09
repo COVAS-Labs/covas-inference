@@ -1,0 +1,27 @@
+# Build artifacts
+build/
+dist/
+*.egg-info/
+.skbuild/
+
+# Python environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# IDE & local config
+.vscode/
+.idea/
+.env
+.env.*
+compile_commands.json
+
+# Models & temporary files
+*.gguf
+models/*.gguf
+*.bin
+*.tmp

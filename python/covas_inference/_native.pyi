@@ -1,0 +1,456 @@
+from enum import IntEnum
+
+STATE_SEQ_FLAG_NONE: int
+STATE_SEQ_FLAG_PARTIAL_ONLY: int
+STATE_SEQ_FLAG_ON_DEVICE: int
+
+class LogLevel(IntEnum):
+    ERROR = 0
+    WARN = 1
+    INFO = 2
+    DEBUG = 3
+
+class DeviceInfo:
+    name: str
+    description: str
+    type: str
+    memory_free: int
+    memory_total: int
+    def __init__(self) -> None: ...
+
+class BackendInfo:
+    llama_version: str
+    system_info: str
+    supports_gpu_offload: bool
+    supports_mmap: bool
+    supports_mlock: bool
+    max_devices: int
+    max_parallel_sequences: int
+    devices: list[DeviceInfo]
+    def __init__(self) -> None: ...
+
+class ModelConfig:
+    model_path: str
+    n_gpu_layers: int
+    main_gpu: int
+    split_mode: int
+    vocab_only: bool
+    check_tensors: bool
+    def __init__(
+        self,
+        model_path: str = "",
+        n_gpu_layers: int = -1,
+        main_gpu: int = 0,
+        split_mode: int = 1,
+        vocab_only: bool = False,
+        check_tensors: bool = False,
+    ) -> None: ...
+
+class ModelInfo:
+    description: str
+    chat_template: str
+    n_vocab: int
+    n_ctx_train: int
+    n_embd: int
+    n_layer: int
+    n_head: int
+    n_head_kv: int
+    n_params: int
+    size_bytes: int
+    bos_token: int
+    eos_token: int
+    eot_token: int
+    add_bos: bool
+    add_eos: bool
+    has_encoder: bool
+    has_decoder: bool
+    is_recurrent: bool
+    is_hybrid: bool
+    n_swa: int
+    def __init__(self) -> None: ...
+
+class ContextConfig:
+    n_ctx: int
+    n_batch: int
+    n_ubatch: int
+    n_seq_max: int
+    n_threads: int
+    n_threads_batch: int
+    flash_attn: int
+    offload_kqv: bool
+    kv_unified: bool
+    swa_full: bool
+    type_k: str
+    type_v: str
+    embeddings: bool
+    no_perf: bool
+    def __init__(
+        self,
+        n_ctx: int = 4096,
+        n_batch: int = 2048,
+        n_ubatch: int = 512,
+        n_seq_max: int = 4,
+        n_threads: int = 0,
+        n_threads_batch: int = 0,
+        flash_attn: int = -1,
+        offload_kqv: bool = True,
+        kv_unified: bool = False,
+        swa_full: bool = True,
+        type_k: str = "f16",
+        type_v: str = "f16",
+        embeddings: bool = False,
+        no_perf: bool = False,
+    ) -> None: ...
+
+class BatchEntry:
+    token: int
+    pos: int
+    seq_ids: list[int]
+    output_logits: bool
+    def __init__(
+        self,
+        token: int = -1,
+        pos: int = 0,
+        seq_ids: list[int] = ...,
+        output_logits: bool = False,
+    ) -> None: ...
+
+class SamplerConfig:
+    seed: int
+    temperature: float
+    top_k: int
+    top_p: float
+    min_p: float
+    typical_p: float
+    penalty_last_n: int
+    repeat_penalty: float
+    frequency_penalty: float
+    presence_penalty: float
+    logit_bias: list[tuple[int, float]]
+    grammar: str
+    grammar_root: str
+    reasoning_budget_tokens: int
+    reasoning_budget_start_tag: str
+    reasoning_budget_end_tags: list[str]
+    reasoning_budget_message: str
+    def __init__(
+        self,
+        seed: int = 0xFFFFFFFF,
+        temperature: float = 0.7,
+        top_k: int = 40,
+        top_p: float = 0.95,
+        min_p: float = 0.05,
+        typical_p: float = 1.0,
+        penalty_last_n: int = 64,
+        repeat_penalty: float = 1.0,
+        frequency_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
+        logit_bias: list[tuple[int, float]] = ...,
+        grammar: str = "",
+        grammar_root: str = "root",
+        reasoning_budget_tokens: int = -1,
+        reasoning_budget_start_tag: str = "",
+        reasoning_budget_end_tags: list[str] = ...,
+        reasoning_budget_message: str = ...,
+    ) -> None: ...
+
+class ChatToolCall:
+    id: str
+    name: str
+    arguments: str
+    def __init__(self, id: str = "", name: str = "", arguments: str = "") -> None: ...
+
+class ChatMessage:
+    role: str
+    content: str
+    reasoning_content: str
+    tool_calls: list[ChatToolCall]
+    tool_call_id: str
+    tool_name: str
+    def __init__(
+        self,
+        role: str = "",
+        content: str = "",
+        reasoning_content: str = "",
+        tool_calls: list[ChatToolCall] = ...,
+        tool_call_id: str = "",
+        tool_name: str = "",
+    ) -> None: ...
+
+class ChatTool:
+    name: str
+    description: str
+    parameters_json: str
+    def __init__(
+        self,
+        name: str = "",
+        description: str = "",
+        parameters_json: str = "{}",
+    ) -> None: ...
+
+class ChatTemplateCaps:
+    @property
+    def supports_tools(self) -> bool: ...
+    @property
+    def supports_tool_calls(self) -> bool: ...
+    @property
+    def supports_system_role(self) -> bool: ...
+    @property
+    def supports_parallel_tool_calls(self) -> bool: ...
+    @property
+    def supports_preserve_reasoning(self) -> bool: ...
+    @property
+    def supports_reasoning_effort(self) -> bool: ...
+    @property
+    def supports_string_content(self) -> bool: ...
+    @property
+    def supports_typed_content(self) -> bool: ...
+    @property
+    def supports_object_arguments(self) -> bool: ...
+    @property
+    def supports_thinking(self) -> bool: ...
+    @property
+    def supports_enable_thinking(self) -> bool: ...
+    @property
+    def reasoning_effort_levels(self) -> list[str]: ...
+    @property
+    def reasoning_effort_rejected(self) -> list[str]: ...
+    def __init__(self) -> None: ...
+
+class ChatMessageSpan:
+    @property
+    def role(self) -> str: ...
+    @property
+    def pos(self) -> int: ...
+    @property
+    def len(self) -> int: ...
+    def __init__(self) -> None: ...
+
+class ChatSessionConfig:
+    messages: list[ChatMessage]
+    tools: list[ChatTool]
+    tool_choice: str
+    allowed_tools: list[str]
+    parallel_tool_calls: bool
+    add_generation_prompt: bool
+    enable_thinking: bool
+    reasoning_format: str
+    custom_template: str
+    chat_template_kwargs: dict[str, str]
+    grammar: str
+    json_schema: str
+    use_jinja: bool
+    def __init__(
+        self,
+        messages: list[ChatMessage] = ...,
+        tools: list[ChatTool] = ...,
+        tool_choice: str = "auto",
+        allowed_tools: list[str] = ...,
+        parallel_tool_calls: bool = False,
+        add_generation_prompt: bool = True,
+        enable_thinking: bool = True,
+        reasoning_format: str = "auto",
+        custom_template: str = "",
+        chat_template_kwargs: dict[str, str] = ...,
+        grammar: str = "",
+        json_schema: str = "",
+        use_jinja: bool = True,
+    ) -> None: ...
+
+class ParsedChatMessage:
+    @property
+    def role(self) -> str: ...
+    @property
+    def content(self) -> str: ...
+    @property
+    def reasoning_content(self) -> str: ...
+    @property
+    def tool_calls(self) -> list[ChatToolCall]: ...
+    def __init__(self) -> None: ...
+
+class ParsedChatDelta:
+    @property
+    def reasoning_content_delta(self) -> str: ...
+    @property
+    def content_delta(self) -> str: ...
+    @property
+    def tool_call_index(self) -> int: ...
+    @property
+    def tool_call_delta(self) -> ChatToolCall: ...
+    def __init__(self) -> None: ...
+
+class TokenLogprob:
+    @property
+    def token(self) -> int: ...
+    @property
+    def piece_bytes(self) -> bytes: ...
+    @property
+    def logprob(self) -> float: ...
+    def __init__(self) -> None: ...
+
+class KvSeqBounds:
+    @property
+    def seq_id(self) -> int: ...
+    @property
+    def pos_min(self) -> int: ...
+    @property
+    def pos_max(self) -> int: ...
+    @property
+    def empty(self) -> bool: ...
+    def __init__(self) -> None: ...
+
+class PerfStats:
+    @property
+    def t_start_ms(self) -> float: ...
+    @property
+    def t_load_ms(self) -> float: ...
+    @property
+    def t_p_eval_ms(self) -> float: ...
+    @property
+    def t_eval_ms(self) -> float: ...
+    @property
+    def n_p_eval(self) -> int: ...
+    @property
+    def n_eval(self) -> int: ...
+    @property
+    def n_reused(self) -> int: ...
+    def __init__(self) -> None: ...
+
+def init_backend() -> None: ...
+def set_log_level(level: LogLevel) -> None: ...
+def get_backend_info() -> BackendInfo: ...
+
+class Model:
+    @staticmethod
+    def load(config: ModelConfig) -> Model: ...
+    def info(self) -> ModelInfo: ...
+    def tokenize(
+        self,
+        text: str,
+        add_special: bool = False,
+        parse_special: bool = True,
+    ) -> list[int]: ...
+    def detokenize(
+        self,
+        tokens: list[int],
+        remove_special: bool = False,
+        unparse_special: bool = False,
+    ) -> str: ...
+    def token_to_piece_bytes(
+        self,
+        token: int,
+        lstrip: int = 0,
+        special: bool = False,
+    ) -> bytes: ...
+    def is_eog(self, token: int) -> bool: ...
+    def is_control(self, token: int) -> bool: ...
+    def apply_chat_template(
+        self,
+        messages: list[ChatMessage],
+        add_generation_prompt: bool = True,
+        custom_template: str = "",
+    ) -> str: ...
+    def chat_template_caps(self, custom_template: str = "") -> ChatTemplateCaps: ...
+    def meta_value(self, key: str) -> str: ...
+
+class Context:
+    def __init__(self, model: Model, config: ContextConfig = ...) -> None: ...
+    def decode_tokens(
+        self,
+        tokens: list[int],
+        start_pos: int,
+        seq_id: int = 0,
+        output_last_logits: bool = True,
+    ) -> int: ...
+    def decode_batch(self, entries: list[BatchEntry]) -> int: ...
+    def encode_batch(self, entries: list[BatchEntry]) -> int: ...
+    def get_logits(self, output_index: int = -1) -> list[float]: ...
+    def get_top_logprobs(
+        self,
+        output_index: int = -1,
+        top_k: int = 5,
+    ) -> list[TokenLogprob]: ...
+    def kv_clear(self, clear_data: bool = False) -> None: ...
+    def kv_seq_rm(self, seq_id: int, p0: int = -1, p1: int = -1) -> bool: ...
+    def kv_seq_cp(
+        self,
+        src_seq_id: int,
+        dst_seq_id: int,
+        p0: int = -1,
+        p1: int = -1,
+    ) -> None: ...
+    def kv_seq_keep(self, seq_id: int) -> None: ...
+    def kv_seq_add(self, seq_id: int, p0: int, p1: int, delta: int) -> None: ...
+    def kv_seq_div(self, seq_id: int, p0: int, p1: int, divisor: int) -> None: ...
+    def kv_seq_pos_min(self, seq_id: int) -> int: ...
+    def kv_seq_pos_max(self, seq_id: int) -> int: ...
+    def kv_seq_bounds(self, seq_id: int) -> KvSeqBounds: ...
+    def memory_can_shift(self) -> bool: ...
+    def kv_update(self, optimize: bool = False) -> bool: ...
+    @property
+    def kv_unified(self) -> bool: ...
+    @property
+    def swa_full(self) -> bool: ...
+    def state_seq_get_size(self, seq_id: int, flags: int = ...) -> int: ...
+    def state_seq_get_bytes(self, seq_id: int, flags: int = ...) -> bytes: ...
+    def state_seq_set_bytes(
+        self,
+        dest_seq_id: int,
+        data: bytes,
+        flags: int = ...,
+    ) -> int: ...
+    def state_seq_save_file(
+        self,
+        filepath: str,
+        seq_id: int,
+        tokens: list[int],
+    ) -> int: ...
+    def state_seq_load_file(self, filepath: str, dest_seq_id: int) -> list[int]: ...
+    def request_abort(self) -> None: ...
+    def clear_abort(self) -> None: ...
+    def is_aborted(self) -> bool: ...
+    @property
+    def n_ctx(self) -> int: ...
+    @property
+    def n_ctx_seq(self) -> int: ...
+    @property
+    def n_batch(self) -> int: ...
+    @property
+    def n_ubatch(self) -> int: ...
+    @property
+    def n_seq_max(self) -> int: ...
+    @property
+    def model(self) -> Model: ...
+    def perf(self) -> PerfStats: ...
+    def reset_perf(self) -> None: ...
+
+class ChatSession:
+    def __init__(self, model: Model, config: ChatSessionConfig = ...) -> None: ...
+    def prompt_text(self) -> str: ...
+    def generation_prompt(self) -> str: ...
+    def format_name(self) -> str: ...
+    def supports_thinking(self) -> bool: ...
+    def thinking_start_tag(self) -> str: ...
+    def thinking_end_tags(self) -> list[str]: ...
+    def additional_stops(self) -> list[str]: ...
+    def grammar(self) -> str: ...
+    def grammar_lazy(self) -> bool: ...
+    def is_preserved_token(self, token: int) -> bool: ...
+    def preserved_tokens(self) -> list[int]: ...
+    def split_message_spans(self, tokens: list[int]) -> list[ChatMessageSpan]: ...
+    def feed_token(self, piece: str, token_id: int) -> list[ParsedChatDelta]: ...
+    def feed_text(self, text: str) -> list[ParsedChatDelta]: ...
+    def finish(self, tail: str = "") -> list[ParsedChatDelta]: ...
+    def current_message(self) -> ParsedChatMessage: ...
+
+class Sampler:
+    def __init__(
+        self,
+        model: Model,
+        config: SamplerConfig = ...,
+        chat_session: ChatSession | None = None,
+    ) -> None: ...
+    def sample(self, ctx: Context, output_index: int = -1) -> int: ...
+    def accept(self, token: int) -> None: ...
+    def reset(self) -> None: ...
+    def clone(self) -> Sampler: ...

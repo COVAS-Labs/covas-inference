@@ -1,0 +1,1471 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>COVAS KV Visualizer</title>
+<style>
+  :root {
+    --bg: #0b0d11;
+    --card: #12151c;
+    --lane: #0d1016;
+    --secondary: #1b202b;
+    --border: #252b38;
+    --border-hi: #343d50;
+    --fg: #e5e7eb;
+    --muted: #94a3b8;
+    --hit: #22c55e;
+    --hit-bg: rgba(34, 197, 94, 0.16);
+    --hit-fg: #86efac;
+    --miss: #ef4444;
+    --miss-bg: rgba(239, 68, 68, 0.17);
+    --miss-fg: #fca5a5;
+    --pp: #3b82f6;
+    --pp-bg: rgba(59, 130, 246, 0.24);
+    --pp-fg: #93c5fd;
+    --tg: #2dd4bf;
+    --tg-bg: rgba(20, 184, 166, 0.22);
+    --tg-fg: #99f6e4;
+    --admit: #a855f7;
+    --admit-fg: #d8b4fe;
+    --warn: #f59e0b;
+    --radius: 9px;
+    --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
+    min-height: 100%;
+  }
+
+  .app {
+    max-width: 1480px;
+    margin: 0 auto;
+    padding: 14px 18px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 13px 16px;
+  }
+
+  .mono { font-family: var(--font-mono); }
+  .muted { color: var(--muted); }
+
+  /* Header */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 10px 16px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .brand-title {
+    font-weight: 700;
+    font-size: 15px;
+    letter-spacing: -0.01em;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-family: var(--font-mono);
+    background: var(--secondary);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    display: inline-block;
+    background: #64748b;
+  }
+  .dot.ok { background: var(--hit); box-shadow: 0 0 6px rgba(34, 197, 94, 0.7); }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--miss); }
+  .dot.tg { background: var(--tg); box-shadow: 0 0 6px rgba(45, 212, 191, 0.7); }
+  .dot.pp { background: var(--pp); box-shadow: 0 0 6px rgba(59, 130, 246, 0.7); }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  .btn {
+    padding: 5px 11px;
+    border-radius: 7px;
+    font-size: 11.5px;
+    font-weight: 500;
+    background: var(--secondary);
+    border: 1px solid var(--border);
+    color: var(--fg);
+    cursor: pointer;
+    transition: border-color 140ms, background 140ms, color 140ms;
+  }
+  .btn:hover { border-color: var(--border-hi); background: #222938; }
+  .btn.active { border-color: var(--pp); color: var(--pp-fg); background: rgba(59, 130, 246, 0.14); }
+  .btn.danger:hover { border-color: var(--miss); color: var(--miss-fg); }
+
+  /* KPI Strip */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 600px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi { padding: 11px 13px; }
+  .kpi-label {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-size: 20px;
+    font-weight: 700;
+    font-family: var(--font-mono);
+    line-height: 1.2;
+  }
+  .kpi-sub {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 3px;
+    font-family: var(--font-mono);
+  }
+
+  /* Hero Visualizer */
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 11px;
+  }
+  .section-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .lane {
+    background: var(--lane);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 11px 13px;
+  }
+  .lane-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 9px;
+  }
+  .lane-title {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #cbd5e1;
+  }
+  .lane-meta {
+    font-size: 11px;
+    font-family: var(--font-mono);
+    color: var(--muted);
+  }
+
+  /* Request Row: horizontal row of uniform small squares + TG turquoise squares on right */
+  .req-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 4px 2px;
+    min-height: 36px;
+  }
+  .empty-state {
+    width: 100%;
+    min-height: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    border: 1px dashed var(--border);
+    border-radius: 6px;
+    padding: 8px;
+  }
+
+  .rblk {
+    position: relative;
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+    border-radius: 3px;
+    border: 1px solid var(--border);
+    background: #171b24;
+    cursor: default;
+    transition: border-color 180ms ease, background-color 180ms ease, transform 180ms ease, box-shadow 180ms ease;
+    animation: blkPop 200ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  }
+  .rblk:hover { transform: scale(1.22); z-index: 5; }
+
+  .rblk.hit {
+    background: rgba(34, 197, 94, 0.72);
+    border-color: #4ade80;
+  }
+  .rblk.miss {
+    background: rgba(239, 68, 68, 0.72);
+    border-color: #f87171;
+  }
+  .rblk.pp-active {
+    background: rgba(59, 130, 246, 0.88);
+    border-color: #93c5fd;
+    box-shadow: 0 0 8px rgba(59, 130, 246, 0.7);
+    transform: scale(1.1);
+  }
+  .rblk.pp-done {
+    background: rgba(59, 130, 246, 0.78);
+    border-color: #60a5fa;
+  }
+  .rblk.admitted {
+    background: rgba(168, 85, 247, 0.84);
+    border-color: #d8b4fe;
+    box-shadow: 0 0 8px rgba(168, 85, 247, 0.55);
+  }
+  .rblk.tg {
+    background: rgba(20, 184, 166, 0.78);
+    border-color: #5eead4;
+    animation: tgPop 180ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  }
+  .rblk.tg.live {
+    background: #2dd4bf;
+    border-color: #ccfbf1;
+    box-shadow: 0 0 9px rgba(45, 212, 191, 0.75);
+    transform: scale(1.08);
+  }
+
+  .tg-subrow {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .tg-subrow-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 5px;
+    font-size: 10px;
+    font-family: var(--font-mono);
+    color: var(--muted);
+  }
+  .tg-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-height: 24px;
+    padding: 2px;
+  }
+
+  /* Flow Bridge */
+  .flow-bridge {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 6px;
+  }
+  .flow-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    border: 1px solid var(--border);
+    background: var(--secondary);
+    color: var(--muted);
+    transition: all 200ms ease;
+  }
+  .flow-tag.hit-on { background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.5); color: var(--hit-fg); }
+  .flow-tag.write-on { background: rgba(168, 85, 247, 0.18); border-color: rgba(168, 85, 247, 0.6); color: var(--admit-fg); }
+  .flow-tag.evict-on { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.55); color: var(--miss-fg); }
+
+  /* Cache Grid (multi-row wrapping grid of uniform small squares, oldest -> newest) */
+  .cache-grid {
+    display: flex;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    gap: 4px;
+    min-height: 44px;
+    max-height: 240px;
+    overflow-y: auto;
+    padding: 4px 2px;
+  }
+  .cblk {
+    position: relative;
+    width: 18px;
+    height: 18px;
+    border-radius: 3px;
+    border: 1px solid #333c4f;
+    background: #1e2533;
+    cursor: default;
+    transition: background-color 200ms ease, border-color 200ms ease, transform 200ms ease, opacity 260ms ease, box-shadow 200ms ease;
+  }
+  .cblk:hover { transform: scale(1.25); z-index: 5; }
+  .cblk.pinned::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: rgba(248, 250, 252, 0.85);
+  }
+
+  .cblk.hit {
+    background: rgba(34, 197, 94, 0.78);
+    border-color: #4ade80;
+    box-shadow: 0 0 7px rgba(34, 197, 94, 0.45);
+  }
+  .cblk.new-admit {
+    background: rgba(168, 85, 247, 0.84);
+    border-color: #d8b4fe;
+    box-shadow: 0 0 9px rgba(168, 85, 247, 0.55);
+    animation: admitPop 320ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  }
+  .cblk.evicting {
+    background: rgba(239, 68, 68, 0.85);
+    border-color: #fca5a5;
+    box-shadow: 0 0 9px rgba(239, 68, 68, 0.55);
+    animation: evictShake 300ms ease;
+  }
+  .cblk.evict-out {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+
+  /* Flying square ghost for request -> cache admission animation */
+  .fly-ghost {
+    position: fixed;
+    z-index: 9999;
+    pointer-events: none;
+    width: 18px;
+    height: 18px;
+    border-radius: 3px;
+    background: rgba(168, 85, 247, 0.88);
+    border: 1px solid #d8b4fe;
+    box-shadow: 0 4px 14px rgba(168, 85, 247, 0.55);
+    transition: transform 440ms cubic-bezier(0.22, 1, 0.36, 1), opacity 440ms ease;
+  }
+
+  .cache-bar-wrap {
+    margin-top: 9px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 11px;
+    font-family: var(--font-mono);
+  }
+  .cache-bar {
+    flex: 1;
+    height: 7px;
+    background: var(--secondary);
+    border-radius: 999px;
+    overflow: hidden;
+    display: flex;
+  }
+  .cache-bar > div { height: 100%; transition: width 280ms ease; }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-top: 10px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+
+  /* Two-column lower section */
+  .two-col {
+    display: grid;
+    grid-template-columns: 1.15fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
+
+  .bars-wrap {
+    display: flex;
+    align-items: flex-end;
+    gap: 5px;
+    height: 104px;
+    padding-top: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .bar-col {
+    flex: 1;
+    min-width: 10px;
+    max-width: 34px;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    gap: 1px;
+    cursor: pointer;
+    transition: opacity 150ms;
+  }
+  .bar-col:hover { opacity: 0.85; }
+  .seg-res { background: var(--hit); border-radius: 0 0 2px 2px; }
+  .seg-dec { background: var(--pp); }
+  .seg-tg { background: var(--tg); border-radius: 2px 2px 0 0; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  th {
+    text-align: left;
+    font-weight: 500;
+    color: var(--muted);
+    padding: 5px 6px;
+    border-bottom: 1px solid var(--border);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  td {
+    padding: 6px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    font-family: var(--font-mono);
+  }
+  tbody tr { cursor: pointer; transition: background 120ms; }
+  tbody tr:hover { background: rgba(255, 255, 255, 0.03); }
+  tbody tr.selected { background: rgba(59, 130, 246, 0.12); }
+
+  /* Log console */
+  .log-box {
+    background: var(--lane);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    height: 175px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .log-line {
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: #cbd5e1;
+  }
+  .log-ts { color: #64748b; margin-right: 6px; }
+  .tag-kv { color: var(--hit-fg); }
+  .tag-pp { color: var(--pp-fg); }
+  .tag-tg { color: var(--tg-fg); }
+  .tag-cache { color: var(--miss-fg); }
+
+  /* Floating tooltip */
+  #tooltip {
+    position: fixed;
+    z-index: 10000;
+    pointer-events: none;
+    background: #0f131b;
+    border: 1px solid var(--border-hi);
+    border-radius: 7px;
+    padding: 8px 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--fg);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    max-width: 300px;
+    display: none;
+  }
+  #tooltip .tt-title { font-weight: 700; margin-bottom: 4px; color: #f8fafc; }
+  #tooltip .tt-row { display: flex; justify-content: space-between; gap: 14px; color: var(--muted); }
+  #tooltip .tt-row b { color: var(--fg); font-weight: 500; }
+
+  @keyframes blkPop {
+    from { opacity: 0; transform: translateY(-6px) scale(0.95); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes tgPop {
+    from { opacity: 0; transform: translateX(-6px) scale(0.9); }
+    to { opacity: 1; transform: translateX(0) scale(1); }
+  }
+  @keyframes admitPop {
+    0% { opacity: 0; transform: scale(0.85); }
+    65% { opacity: 1; transform: scale(1.04); }
+    100% { opacity: 1; transform: scale(1); }
+  }
+  @keyframes evictShake {
+    0%, 100% { transform: translateX(0); }
+    25% { transform: translateX(-2px); }
+    75% { transform: translateX(2px); }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- 1. Top Status & Control Bar -->
+  <div class="card topbar">
+    <div class="brand">
+      <span class="brand-title">COVAS KV Visualizer</span>
+      <span class="pill" id="model-pill"><span class="dot" id="model-dot"></span><span id="model-text">Connecting...</span></span>
+    </div>
+    <div class="controls">
+      <span class="pill"><span class="dot" id="metrics-dot"></span>Metrics SSE</span>
+      <span class="pill"><span class="dot" id="logs-dot"></span>Logs SSE</span>
+      <button class="btn" id="btn-pause" type="button">Pause</button>
+      <button class="btn" id="btn-reset" type="button">Reset Metrics</button>
+      <button class="btn danger" id="btn-clear-kv" type="button">Clear KV</button>
+    </div>
+  </div>
+
+  <!-- 2. KPI Strip -->
+  <div class="kpi-grid">
+    <div class="card kpi">
+      <div class="kpi-label">Cache Hit Rate</div>
+      <div class="kpi-val" id="kpi-hit" style="color:var(--hit);">—</div>
+      <div class="kpi-sub" id="kpi-hit-sub">0 / 0 tok</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-label">TTFB (p50 / p95)</div>
+      <div class="kpi-val" id="kpi-ttfb" style="color:var(--pp-fg);">—</div>
+      <div class="kpi-sub" id="kpi-ttfb-sub">p95 — · mean —</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-label">Prefill (Eff.)</div>
+      <div class="kpi-val" id="kpi-pp">—</div>
+      <div class="kpi-sub" id="kpi-pp-sub">decode —</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-label">Generation (TG)</div>
+      <div class="kpi-val" id="kpi-tg" style="color:var(--tg);">—</div>
+      <div class="kpi-sub" id="kpi-tg-sub">0 reqs · 0 switches</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-label">KV Cache</div>
+      <div class="kpi-val" id="kpi-kv">—</div>
+      <div class="kpi-sub" id="kpi-kv-sub">0 blocks · 0× evict</div>
+    </div>
+  </div>
+
+  <!-- 3. HERO: Direct Request Chunks Row + KV Cache Grid -->
+  <div class="card">
+    <div class="section-head">
+      <div class="section-title">
+        <span>Live KV Execution &amp; Cache</span>
+        <span class="pill" id="active-task-pill">task=—</span>
+        <span class="mono muted" style="font-size:11.5px;" id="active-req-meta">Waiting for requests...</span>
+      </div>
+      <span class="pill" id="stage-pill"><span class="dot" id="stage-dot"></span><span id="stage-text">Idle</span></span>
+    </div>
+
+    <!-- Request Chunks Row + TG Subrow -->
+    <div class="lane">
+      <div class="lane-head">
+        <span class="lane-title">Incoming Request Chunks (Left → Right)</span>
+        <span class="lane-meta" id="req-lane-meta">No active request</span>
+      </div>
+      <div class="req-row" id="req-row">
+        <div class="empty-state">Send a request to /v1/chat/completions to watch live chunk matching, prefill sweep, and TG blocks.</div>
+      </div>
+      <div class="tg-subrow">
+        <div class="tg-subrow-head">
+          <span style="text-transform:uppercase; letter-spacing:0.05em; font-weight:600; color:var(--tg-fg);">Token Generation (TG)</span>
+          <span id="tg-lane-meta">Waiting for first token...</span>
+        </div>
+        <div class="tg-row" id="tg-row"></div>
+      </div>
+    </div>
+
+    <!-- Flow Bridge -->
+    <div class="flow-bridge">
+      <span class="flow-tag" id="flow-hit">↑ 0 cache hits</span>
+      <span class="flow-tag" id="flow-write">↓ +0 chunks written to cache</span>
+      <span class="flow-tag" id="flow-evict">✕ 0 blocks evicted</span>
+    </div>
+
+    <!-- Cache Grid (Multi-row wrapping, sorted by insert time) -->
+    <div class="lane">
+      <div class="lane-head">
+        <span class="lane-title">KV Cache Grid (Sorted by Insert Time: Oldest → Newest)</span>
+        <span class="lane-meta" id="cache-lane-meta">0 blocks · 0.0 MiB</span>
+      </div>
+      <div class="cache-grid" id="cache-grid">
+        <div class="empty-state">KV cache is currently empty.</div>
+      </div>
+      <div class="cache-bar-wrap">
+        <span class="muted">Capacity</span>
+        <div class="cache-bar">
+          <div id="cbar-hit" style="width:0%; background:var(--hit);"></div>
+          <div id="cbar-idle" style="width:0%; background:#475569;"></div>
+          <div id="cbar-new" style="width:0%; background:var(--admit);"></div>
+        </div>
+        <span class="muted" id="cbar-pct">0.0%</span>
+      </div>
+    </div>
+
+    <div class="legend">
+      <span class="legend-item"><span class="swatch" style="background:var(--hit);"></span>Cache Hit (Request &amp; Cache)</span>
+      <span class="legend-item"><span class="swatch" style="background:var(--miss);"></span>Cache Miss / Evicting</span>
+      <span class="legend-item"><span class="swatch" style="background:var(--pp);"></span>Prefill (L→R) / Not Cached</span>
+      <span class="legend-item"><span class="swatch" style="background:var(--admit);"></span>Written to Cache (Request &amp; Cache)</span>
+      <span class="legend-item"><span class="swatch" style="background:var(--tg);"></span>Token Generation (TG)</span>
+    </div>
+  </div>
+
+  <!-- 4. Secondary Row: Recent Requests + Active Tasks -->
+  <div class="two-col">
+    <div class="card">
+      <div class="section-head" style="margin-bottom:6px;">
+        <span class="section-title" style="font-size:12.5px;">Recent Requests</span>
+        <span class="mono muted" style="font-size:10.5px;">Restore (green) · Decode (blue) · TG (turquoise)</span>
+      </div>
+      <div class="bars-wrap" id="recent-bars">
+        <div class="empty-state" style="min-height:80px;">No completed requests yet.</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-head" style="margin-bottom:6px;">
+        <span class="section-title" style="font-size:12.5px;">Active Tasks</span>
+        <span class="mono muted" style="font-size:10.5px;" id="task-filter-hint">click row to filter logs</span>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Task</th><th>Reqs</th><th>Hit %</th><th>TTFB p50</th><th>Evict</th></tr>
+        </thead>
+        <tbody id="tasks-tbody">
+          <tr><td colspan="5" class="muted" style="text-align:center; padding:16px;">No tasks recorded yet.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 5. Live Log Stream Console -->
+  <div class="card" style="padding:11px 16px;">
+    <div class="section-head" style="margin-bottom:8px;">
+      <span class="section-title" style="font-size:12.5px;">
+        Live Event Stream <span class="mono muted" style="font-weight:400; font-size:11px;">/v1/logs/stream</span>
+      </span>
+      <div class="controls">
+        <button class="btn active" id="btn-level" type="button">Level: INFO</button>
+        <button class="btn active" id="btn-autoscroll" type="button">Auto-scroll: ON</button>
+        <button class="btn" id="btn-clear-logs" type="button">Clear</button>
+      </div>
+    </div>
+    <div class="log-box" id="log-box"></div>
+  </div>
+
+</div>
+
+<div id="tooltip"></div>
+
+<script>
+(() => {
+  const TG_TOKENS_PER_BLOCK = 16;
+  const EVICT_HOLD_MS = 950;
+  const NEW_ADMIT_GLOW_MS = 1800;
+
+  const state = {
+    paused: false,
+    autoScroll: true,
+    logLevel: 'INFO',
+    selectedTask: null,
+    metrics: null,
+    // Ordered list of cache blocks sorted by insert_order (oldest -> newest)
+    cacheBlocks: [],
+    // Transient visual states for cache blocks
+    hitIds: new Set(),
+    newAdmitIds: new Set(),
+    evictingIds: new Set(),
+    // Active request state
+    req: null,
+    logs: [],
+    metricsEs: null,
+    logsEs: null,
+    ppRafId: null,
+  };
+
+  // DOM refs
+  const $ = (id) => document.getElementById(id);
+  const elModelDot = $('model-dot');
+  const elModelText = $('model-text');
+  const elMetricsDot = $('metrics-dot');
+  const elLogsDot = $('logs-dot');
+  const elReqRow = $('req-row');
+  const elTgRow = $('tg-row');
+  const elTgLaneMeta = $('tg-lane-meta');
+  const elCacheGrid = $('cache-grid');
+  const elActiveTaskPill = $('active-task-pill');
+  const elActiveReqMeta = $('active-req-meta');
+  const elStagePill = $('stage-pill');
+  const elStageDot = $('stage-dot');
+  const elStageText = $('stage-text');
+  const elReqLaneMeta = $('req-lane-meta');
+  const elCacheLaneMeta = $('cache-lane-meta');
+  const elFlowHit = $('flow-hit');
+  const elFlowWrite = $('flow-write');
+  const elFlowEvict = $('flow-evict');
+  const elRecentBars = $('recent-bars');
+  const elTasksTbody = $('tasks-tbody');
+  const elLogBox = $('log-box');
+  const elTooltip = $('tooltip');
+
+  // Formatting helpers
+  const fmtTok = (n) => {
+    if (n == null) return '0';
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
+    return String(Math.round(n));
+  };
+  const fmtTps = (v) => {
+    if (!v || v <= 0) return '—';
+    return v >= 1000 ? (v / 1000).toFixed(1) + 'k/s' : v.toFixed(1) + '/s';
+  };
+  const fmtMs = (v) => {
+    if (v == null || v <= 0) return '—';
+    return v >= 1000 ? (v / 1000).toFixed(2) + 's' : Math.round(v) + 'ms';
+  };
+  const fmtBytes = (b) => {
+    if (!b || b <= 0) return '0 B';
+    if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + ' MiB';
+    if (b >= 1024) return (b / 1024).toFixed(1) + ' KiB';
+    return b + ' B';
+  };
+  const shortName = (name, role) => {
+    if (!name) return role || 'seg';
+    return name
+      .replace(/^system/, 'sys')
+      .replace(/^user/, 'u')
+      .replace(/^assistant/, 'a')
+      .replace(/^tool/, 't')
+      .replace(/^generation_prompt$/, 'gen')
+      .replace(/_chunk_/, '#')
+      .replace(/_part_/, '#')
+      .slice(0, 14);
+  };
+
+  // Tooltip helpers
+  function showTooltip(e, title, rows) {
+    let html = `<div class="tt-title">${escapeHtml(title)}</div>`;
+    for (const [k, v] of rows) {
+      html += `<div class="tt-row"><span>${escapeHtml(k)}</span><b>${escapeHtml(String(v))}</b></div>`;
+    }
+    elTooltip.innerHTML = html;
+    elTooltip.style.display = 'block';
+    moveTooltip(e);
+  }
+  function moveTooltip(e) {
+    const pad = 12;
+    const rect = elTooltip.getBoundingClientRect();
+    let x = e.clientX + pad;
+    let y = e.clientY + pad;
+    if (x + rect.width > window.innerWidth - 8) x = Math.max(8, e.clientX - rect.width - pad);
+    if (y + rect.height > window.innerHeight - 8) y = Math.max(8, e.clientY - rect.height - pad);
+    elTooltip.style.left = x + 'px';
+    elTooltip.style.top = y + 'px';
+  }
+  function hideTooltip() {
+    elTooltip.style.display = 'none';
+  }
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  // Stage indicator
+  function setStage(mode, text) {
+    elStageText.textContent = text;
+    elStageDot.className = 'dot ' + (mode === 'hit' ? 'ok' : mode === 'pp' ? 'pp' : mode === 'tg' ? 'tg' : mode === 'cache' ? 'ok' : '');
+    if (mode === 'tg') {
+      elStagePill.style.borderColor = 'var(--tg)';
+      elStagePill.style.color = 'var(--tg-fg)';
+    } else if (mode === 'pp') {
+      elStagePill.style.borderColor = 'var(--pp)';
+      elStagePill.style.color = 'var(--pp-fg)';
+    } else if (mode === 'hit' || mode === 'cache') {
+      elStagePill.style.borderColor = 'var(--hit)';
+      elStagePill.style.color = 'var(--hit-fg)';
+    } else {
+      elStagePill.style.borderColor = 'var(--border)';
+      elStagePill.style.color = 'var(--muted)';
+    }
+  }
+
+  // Render active request row (chunks + left-to-right PP blue fill + right-side TG turquoise blocks)
+  function renderRequestRow() {
+    const req = state.req;
+    if (!req || !req.segments.length) {
+      elReqRow.innerHTML = '<div class="empty-state">Send a request to /v1/chat/completions to watch live chunk matching, prefill sweep, and TG blocks.</div>';
+      return;
+    }
+
+    elActiveTaskPill.textContent = `task=${req.taskTag || '—'}`;
+    elActiveReqMeta.textContent =
+      `${fmtTok(req.promptTokens)} prompt` +
+      (req.tgTokens > 0 ? ` + ${req.tgTokens} gen tok` : ' tok') +
+      ` · ${req.segments.length} chunks`;
+
+    const ppPct = req.remainingPp > 0
+      ? Math.min(100, Math.round((req.ppDone / req.remainingPp) * 100))
+      : 100;
+    const tgCount = req.tgTokens > 0 ? Math.max(1, Math.ceil(req.tgTokens / TG_TOKENS_PER_BLOCK)) : 0;
+    elReqLaneMeta.textContent =
+      `Hits: ${req.hits} · Misses: ${req.misses}` +
+      (req.remainingPp > 0 ? ` · PP ${req.ppDone}/${req.remainingPp} (${ppPct}%)` : '') +
+      (req.tgTokens > 0 ? ` · TG ${req.tgTokens} tok (${req.tgTps ? req.tgTps.toFixed(1) + '/s' : 'live'})` : '');
+
+    // Build / update uniform small square nodes when same request, else rebuild
+    if (elReqRow.dataset.reqSeq !== String(req.seq)) {
+      elReqRow.dataset.reqSeq = String(req.seq);
+      elReqRow.innerHTML = '';
+      for (const seg of req.segments) {
+        const div = document.createElement('div');
+        div.className = 'rblk ' + (seg.status === 'hit' ? 'hit' : 'miss');
+        div.dataset.segIdx = String(seg.index);
+        if (seg.id) div.dataset.blockId = seg.id;
+
+        div.addEventListener('mouseenter', (e) => {
+          const writeStatus = seg.status === 'hit'
+            ? 'Already cached'
+            : (req.admitDone
+                ? (req.admittedIds.has(seg.id) ? 'STORED in cache' : 'SKIPPED (not cached)')
+                : 'Pending');
+          showTooltip(e, `${seg.name || seg.role} (#${seg.index})`, [
+            ['Status', seg.status.toUpperCase()],
+            ['Cache Write', writeStatus],
+            ['Role', seg.role],
+            ['Tokens', `${seg.n_tokens} (pos ${seg.start_pos}..${seg.end_pos})`],
+            ['RoPE Shift', seg.shift ? `${seg.shift > 0 ? '+' : ''}${seg.shift}` : '0 (exact)'],
+            ['Reuse Count', seg.reuse_count ?? 0],
+            ['Pinned', seg.pinned ? 'yes' : 'no'],
+          ]);
+        });
+        div.addEventListener('mousemove', moveTooltip);
+        div.addEventListener('mouseleave', hideTooltip);
+        elReqRow.appendChild(div);
+      }
+    }
+
+    // Global chunk-to-chunk progression from left to right across uncached squares
+    const missSegs = req.segments.filter((s) => s.status !== 'hit');
+    const missCount = missSegs.length;
+    const globalFrac = req.ppFinished
+      ? 1
+      : (req.remainingPp > 0 ? Math.min(1, Math.max(0, req.ppDone / req.remainingPp)) : 0);
+    const doneMissCount = req.ppFinished
+      ? missCount
+      : Math.floor(globalFrac * missCount);
+    const hasActiveFrontier = !req.ppFinished && globalFrac > 0 && doneMissCount < missCount;
+
+    for (let i = 0; i < missCount; i++) {
+      const seg = missSegs[i];
+      const node = elReqRow.querySelector(`.rblk[data-seg-idx="${seg.index}"]`);
+      if (!node) continue;
+      if (req.admitDone) {
+        node.className = (seg.id && req.admittedIds.has(seg.id))
+          ? 'rblk admitted'
+          : 'rblk pp-done';
+      } else if (i < doneMissCount) {
+        node.className = 'rblk pp-done';
+      } else if (i === doneMissCount && hasActiveFrontier) {
+        node.className = 'rblk pp-active';
+      } else {
+        node.className = 'rblk miss';
+      }
+    }
+
+    // Update turquoise TG squares in dedicated second row
+    if (elTgRow.dataset.reqSeq !== String(req.seq)) {
+      elTgRow.dataset.reqSeq = String(req.seq);
+      elTgRow.innerHTML = '';
+    }
+    elTgLaneMeta.textContent = req.tgTokens > 0
+      ? `${req.tgTokens} tok` +
+        (req.tgTps ? ` · ${req.tgTps.toFixed(1)} tok/s` : '') +
+        (req.ttftMs ? ` · TTFT ${fmtMs(req.ttftMs)}` : '')
+      : 'Waiting for first token...';
+
+    const existingTg = Array.from(elTgRow.querySelectorAll('.rblk.tg'));
+    for (let i = 0; i < tgCount; i++) {
+      const isLast = i === tgCount - 1;
+      const blockTok = isLast
+        ? (req.tgTokens - i * TG_TOKENS_PER_BLOCK)
+        : TG_TOKENS_PER_BLOCK;
+      let blk = existingTg[i];
+      if (!blk) {
+        blk = document.createElement('div');
+        blk.className = 'rblk tg';
+        blk.addEventListener('mouseenter', (e) => {
+          showTooltip(e, `Token Generation Block #${i + 1}`, [
+            ['Block Tokens', blockTok],
+            ['Total Generated', req.tgTokens],
+            ['Speed', req.tgTps ? `${req.tgTps.toFixed(1)} tok/s` : 'streaming...'],
+            ['TTFT', fmtMs(req.ttftMs)],
+          ]);
+        });
+        blk.addEventListener('mousemove', moveTooltip);
+        blk.addEventListener('mouseleave', hideTooltip);
+        elTgRow.appendChild(blk);
+      }
+      blk.classList.toggle('live', isLast && !req.tgFinished);
+    }
+    for (let i = tgCount; i < existingTg.length; i++) existingTg[i].remove();
+  }
+
+  // Render KV Cache Grid (sorted by insert_order: oldest -> newest)
+  function renderCacheGrid() {
+    const blocks = state.cacheBlocks;
+    const totalBytes = blocks.reduce((acc, b) => acc + (b.size_bytes || 0), 0);
+    const maxBytes = state.metrics?.cache?.max_bytes || 0;
+    const pct = maxBytes > 0 ? Math.min(100, (totalBytes / maxBytes) * 100) : 0;
+
+    elCacheLaneMeta.textContent =
+      `${blocks.length} blocks · ${fmtBytes(totalBytes)}` +
+      (maxBytes > 0 ? ` / ${fmtBytes(maxBytes)} (${pct.toFixed(1)}%)` : '');
+
+    // Update capacity bar (green = hit blocks, blue = newly admitted, slate = idle)
+    const denom = maxBytes > 0 ? maxBytes : Math.max(1, totalBytes);
+    let hitBytes = 0, newBytes = 0, idleBytes = 0;
+    for (const b of blocks) {
+      if (state.evictingIds.has(b.id)) continue;
+      if (state.hitIds.has(b.id)) hitBytes += (b.size_bytes || 0);
+      else if (state.newAdmitIds.has(b.id)) newBytes += (b.size_bytes || 0);
+      else idleBytes += (b.size_bytes || 0);
+    }
+    $('cbar-hit').style.width = Math.min(100, (hitBytes / denom) * 100).toFixed(2) + '%';
+    $('cbar-idle').style.width = Math.min(100, (idleBytes / denom) * 100).toFixed(2) + '%';
+    $('cbar-new').style.width = Math.min(100, (newBytes / denom) * 100).toFixed(2) + '%';
+    $('cbar-pct').textContent = maxBytes > 0 ? `${pct.toFixed(1)}%` : `${blocks.length} blks`;
+
+    if (!blocks.length) {
+      elCacheGrid.innerHTML = '<div class="empty-state">KV cache is currently empty.</div>';
+      return;
+    }
+
+    // Reconcile DOM nodes by block.id to preserve CSS transitions & avoid flicker
+    const emptyNode = elCacheGrid.querySelector('.empty-state');
+    if (emptyNode) emptyNode.remove();
+
+    const existingMap = new Map();
+    for (const child of elCacheGrid.children) {
+      if (child.dataset && child.dataset.blockId) {
+        existingMap.set(child.dataset.blockId, child);
+      }
+    }
+
+    const activeIds = new Set();
+    for (const b of blocks) {
+      activeIds.add(b.id);
+      let node = existingMap.get(b.id);
+      if (!node) {
+        node = document.createElement('div');
+        node.dataset.blockId = b.id;
+        node.addEventListener('mouseenter', (e) => {
+          showTooltip(e, `${b.pinned ? '📌 ' : ''}${b.name || b.role}`, [
+            ['Insert Order', `#${b.insert_order ?? 0}`],
+            ['Task', b.task_tag || '—'],
+            ['Role', b.role || '—'],
+            ['Tokens', b.n_tokens ?? 0],
+            ['Size', fmtBytes(b.size_bytes)],
+            ['Reuse Count', b.reuse_count ?? 0],
+            ['Pinned', b.pinned ? 'yes' : 'no'],
+          ]);
+        });
+        node.addEventListener('mousemove', moveTooltip);
+        node.addEventListener('mouseleave', hideTooltip);
+      }
+      const cls = ['cblk'];
+      if (b.pinned) cls.push('pinned');
+      if (state.evictingIds.has(b.id)) cls.push('evicting');
+      else if (state.hitIds.has(b.id)) cls.push('hit');
+      else if (state.newAdmitIds.has(b.id)) cls.push('new-admit');
+      node.className = cls.join(' ');
+      // Append keeps exact insert_order sequence
+      elCacheGrid.appendChild(node);
+    }
+
+    // Remove stale nodes that are no longer in state.cacheBlocks
+    for (const [id, node] of existingMap.entries()) {
+      if (!activeIds.has(id)) node.remove();
+    }
+  }
+
+  // Animate newly admitted chunks flying from Request Row down to appended Cache Grid blocks
+  function animateTransferToCache(storedItems) {
+    if (!storedItems || !storedItems.length) return;
+    const toAnimate = storedItems.slice(0, 12);
+    for (const item of toAnimate) {
+      const srcEl = elReqRow.querySelector(`.rblk[data-block-id="${CSS.escape(item.id)}"]`);
+      const dstEl = elCacheGrid.querySelector(`.cblk[data-block-id="${CSS.escape(item.id)}"]`);
+      if (!srcEl || !dstEl) continue;
+      const s = srcEl.getBoundingClientRect();
+      const d = dstEl.getBoundingClientRect();
+      if (s.width === 0 || d.width === 0) continue;
+
+      const ghost = document.createElement('div');
+      ghost.className = 'fly-ghost';
+      ghost.style.left = s.left + 'px';
+      ghost.style.top = s.top + 'px';
+      document.body.appendChild(ghost);
+
+      const dx = d.left - s.left;
+      const dy = d.top - s.top;
+      requestAnimationFrame(() => {
+        ghost.style.transform = `translate(${dx}px, ${dy}px)`;
+        ghost.style.opacity = '0.15';
+      });
+      setTimeout(() => ghost.remove(), 460);
+    }
+  }
+
+  // Smooth chunk-to-chunk PP progression loop between kv_plan / pp_progress / pp_done
+  function stopPpAnim() {
+    if (state.ppRafId !== null) {
+      cancelAnimationFrame(state.ppRafId);
+      state.ppRafId = null;
+    }
+  }
+  function startPpAnim() {
+    stopPpAnim();
+    const tick = () => {
+      const req = state.req;
+      if (!req || req.ppFinished || req.remainingPp <= 0) {
+        state.ppRafId = null;
+        return;
+      }
+      const now = performance.now();
+      const elapsedSec = Math.max(0, (now - req.ppAnchorMs) / 1000);
+      const estTps = req.ppRateTps || state.metrics?.throughput?.raw_decode_tps || 2000;
+      const maxEst = Math.max(req.ppDoneActual, Math.floor(req.remainingPp * 0.94));
+      const estDone = Math.min(maxEst, Math.floor(req.ppAnchorDone + elapsedSec * estTps));
+      if (estDone > req.ppDone) {
+        req.ppDone = estDone;
+        renderRequestRow();
+      }
+      state.ppRafId = requestAnimationFrame(tick);
+    };
+    state.ppRafId = requestAnimationFrame(tick);
+  }
+
+  // Handle structured covas_event from /v1/logs/stream
+  function handleStructuredEvent(ev, seq) {
+    if (!ev || !ev.type) return;
+    const t = ev.type;
+
+    if (t === 'kv_plan') {
+      const remPp = ev.remaining_pp || 0;
+      state.req = {
+        seq,
+        taskHash: ev.task_hash || '',
+        taskTag: ev.task_tag || '—',
+        promptTokens: ev.prompt_tokens || 0,
+        cachedTokens: ev.cached_tokens || 0,
+        remainingPp: remPp,
+        hits: ev.hits || 0,
+        misses: ev.misses || 0,
+        segments: ev.segments || [],
+        ppDone: 0,
+        ppDoneActual: 0,
+        ppAnchorDone: 0,
+        ppAnchorMs: performance.now(),
+        ppRateTps: state.metrics?.throughput?.raw_decode_tps || 2000,
+        ppFinished: remPp === 0,
+        tgTokens: 0,
+        tgTps: 0,
+        ttftMs: 0,
+        tgFinished: false,
+        admitDone: false,
+        admittedIds: new Set(),
+      };
+      // Clear previous request's newly-admitted violet highlight when a new request begins
+      state.newAdmitIds = new Set();
+      // Highlight hit blocks green in the cache grid immediately
+      state.hitIds = new Set(
+        (ev.segments || []).filter((s) => s.status === 'hit' && s.id).map((s) => s.id)
+      );
+      elFlowHit.textContent = `↑ ${ev.hits || 0} cache hits (${(ev.hit_pct ?? 0).toFixed(1)}%)`;
+      elFlowHit.className = 'flow-tag ' + ((ev.hits || 0) > 0 ? 'hit-on' : '');
+      elFlowWrite.textContent = '↓ waiting for prefill & commit';
+      elFlowWrite.className = 'flow-tag';
+      elFlowEvict.textContent = '✕ 0 blocks evicted';
+      elFlowEvict.className = 'flow-tag';
+
+      setStage(remPp > 0 ? 'pp' : 'hit', remPp > 0 ? 'Prefill (PP)' : 'Cache Hit');
+      renderRequestRow();
+      renderCacheGrid();
+      if (remPp > 0) startPpAnim();
+      else stopPpAnim();
+      return;
+    }
+
+    if (t === 'pp_progress' && state.req) {
+      const doneTok = ev.done_tokens ?? ev.decoded_done ?? 0;
+      const totTok = ev.total_tokens ?? ev.total_to_decode ?? 0;
+      if (totTok > 0) state.req.remainingPp = totTok;
+      state.req.ppDoneActual = Math.max(state.req.ppDoneActual, doneTok);
+      state.req.ppDone = Math.max(state.req.ppDone, doneTok);
+      state.req.ppAnchorDone = state.req.ppDone;
+      state.req.ppAnchorMs = performance.now();
+      if (ev.tps && ev.tps > 0) state.req.ppRateTps = ev.tps;
+      setStage('pp', `Prefill ${Math.round(ev.pct || 0)}%`);
+      renderRequestRow();
+      return;
+    }
+
+    if (t === 'pp_done' && state.req) {
+      stopPpAnim();
+      state.req.ppDone = state.req.remainingPp || ev.decoded_tokens || 0;
+      state.req.ppDoneActual = state.req.ppDone;
+      state.req.ppFinished = true;
+      setStage('pp', `Prefill Done (${fmtMs(ev.total_ms)})`);
+      renderRequestRow();
+      return;
+    }
+
+    if (t === 'tg_first_token' && state.req) {
+      stopPpAnim();
+      state.req.ppDone = state.req.remainingPp;
+      state.req.ppFinished = true;
+      state.req.ttftMs = ev.ttft_ms || 0;
+      state.req.tgTokens = Math.max(1, state.req.tgTokens);
+      setStage('tg', `Token Gen · TTFT ${fmtMs(ev.ttft_ms)}`);
+      renderRequestRow();
+      return;
+    }
+
+    if (t === 'tg_progress' && state.req) {
+      state.req.tgTokens = ev.completion_tokens || state.req.tgTokens;
+      state.req.tgTps = ev.tps || 0;
+      setStage('tg', `Token Gen · ${state.req.tgTokens} tok (${state.req.tgTps.toFixed(1)}/s)`);
+      renderRequestRow();
+      return;
+    }
+
+    if (t === 'tg_done' && state.req) {
+      state.req.tgTokens = ev.completion_tokens ?? state.req.tgTokens;
+      state.req.tgTps = ev.tps || state.req.tgTps;
+      state.req.ttftMs = ev.ttft_ms || state.req.ttftMs;
+      state.req.tgFinished = true;
+      setStage('cache', `Done · ${state.req.tgTokens} tok (${state.req.tgTps.toFixed(1)}/s)`);
+      renderRequestRow();
+      return;
+    }
+
+    if (t === 'cache_admit') {
+      const storedItems = ev.stored_items || [];
+      const evictedIds = ev.evicted_ids || [];
+
+      elFlowWrite.textContent = `↓ +${ev.stored_entries || 0} written (+${fmtBytes(ev.stored_bytes)})`;
+      elFlowWrite.className = 'flow-tag ' + ((ev.stored_entries || 0) > 0 ? 'write-on' : '');
+      elFlowEvict.textContent = `✕ ${ev.evicted_entries || 0} evicted (-${fmtBytes(ev.evicted_bytes)})`;
+      elFlowEvict.className = 'flow-tag ' + ((ev.evicted_entries || 0) > 0 ? 'evict-on' : '');
+
+      // 1. Mark evicted blocks red in place (keep them briefly visible before removing)
+      const evSet = new Set(evictedIds);
+      for (const id of evSet) state.evictingIds.add(id);
+
+      // 2. Append newly admitted blocks to the end of the cache grid (sorted by insert_order)
+      //    and mark which request chunks made it into the cache vs were skipped
+      const existingIds = new Set(state.cacheBlocks.map((b) => b.id));
+      state.newAdmitIds = new Set();
+      for (const item of storedItems) {
+        state.newAdmitIds.add(item.id);
+        if (!existingIds.has(item.id)) {
+          state.cacheBlocks.push(item);
+          existingIds.add(item.id);
+        }
+      }
+      if (state.req) {
+        state.req.admitDone = true;
+        state.req.admittedIds = new Set(state.newAdmitIds);
+        renderRequestRow();
+      }
+      state.cacheBlocks.sort((a, b) => (a.insert_order || 0) - (b.insert_order || 0));
+      renderCacheGrid();
+
+      // 3. After holding evicted blocks red so user sees them, fade & remove them
+      if (evSet.size > 0) {
+        setTimeout(() => {
+          for (const id of evSet) {
+            const node = elCacheGrid.querySelector(`.cblk[data-block-id="${CSS.escape(id)}"]`);
+            if (node) node.classList.add('evict-out');
+          }
+          setTimeout(() => {
+            for (const id of evSet) state.evictingIds.delete(id);
+            state.cacheBlocks = state.cacheBlocks.filter((b) => !evSet.has(b.id));
+            renderCacheGrid();
+          }, 260);
+        }, EVICT_HOLD_MS);
+      }
+    }
+  }
+
+  // Apply metrics snapshot from /v1/metrics/stream
+  function applyMetrics(m) {
+    state.metrics = m;
+    const model = m.model || {};
+    const cache = m.cache || {};
+    const tok = m.tokens || {};
+    const lat = m.latency_ms || {};
+    const thr = m.throughput || {};
+    const reqs = m.requests || {};
+
+    elModelDot.className = 'dot ok';
+    const budgetStr = cache.max_mib > 0 ? `${Math.round(cache.max_mib)} MiB` : 'Unlimited';
+    elModelText.textContent = `${model.model_id || model.id || 'model'} · ${cache.mode || 'kv'} · ${budgetStr}`;
+
+    $('kpi-hit').textContent = (tok.cache_hit_pct ?? 0).toFixed(1) + '%';
+    $('kpi-hit-sub').textContent = `${fmtTok(tok.cached_total)} / ${fmtTok(tok.prompt_total)} tok`;
+
+    const ttfb = lat.ttfb || {};
+    $('kpi-ttfb').textContent = fmtMs(ttfb.p50);
+    $('kpi-ttfb-sub').textContent = `p95 ${fmtMs(ttfb.p95)} · mean ${fmtMs(ttfb.mean)}`;
+
+    $('kpi-pp').textContent = fmtTps(thr.effective_prompt_tps);
+    $('kpi-pp-sub').textContent = `decode ${fmtTps(thr.raw_decode_tps)}`;
+
+    $('kpi-tg').textContent = fmtTps(thr.generation_tps);
+    $('kpi-tg-sub').textContent = `${reqs.total || 0} reqs · ${reqs.task_switches || 0} switches`;
+
+    $('kpi-kv').textContent = `${(cache.current_mib ?? 0).toFixed(1)} MiB`;
+    $('kpi-kv-sub').textContent =
+      `${cache.current_entries || 0} blks` +
+      (cache.max_mib > 0 ? ` / ${Math.round(cache.max_mib)}M · ${(cache.cache_turnover_ratio ?? 0).toFixed(1)}× evict` : '');
+
+    // Sync cache blocks from authoritative snapshot (preserving any currently-evicting animations)
+    if (Array.isArray(cache.blocks)) {
+      const evictingClones = state.cacheBlocks.filter((b) => state.evictingIds.has(b.id));
+      const snapIds = new Set(cache.blocks.map((b) => b.id));
+      const merged = cache.blocks.slice();
+      for (const eb of evictingClones) {
+        if (!snapIds.has(eb.id)) merged.push(eb);
+      }
+      merged.sort((a, b) => (a.insert_order || 0) - (b.insert_order || 0));
+      state.cacheBlocks = merged;
+      renderCacheGrid();
+    }
+
+    renderRecentBars(m.recent_requests || []);
+    renderTasksTable(m.by_task || {});
+  }
+
+  function renderRecentBars(recent) {
+    if (!recent.length) {
+      elRecentBars.innerHTML = '<div class="empty-state" style="min-height:80px;">No completed requests yet.</div>';
+      return;
+    }
+    const maxTotal = Math.max(1, ...recent.map((r) => (r.prefill_ms || 0) + (r.generation_ms || 0)));
+    elRecentBars.innerHTML = '';
+    for (const r of recent) {
+      const resMs = Math.max(0, r.cache_restore_ms || 0);
+      const decMs = Math.max(0, (r.prefill_ms || 0) - resMs);
+      const tgMs = Math.max(0, r.generation_ms || 0);
+      const col = document.createElement('div');
+      col.className = 'bar-col';
+      col.innerHTML =
+        `<div class="seg-tg" style="height:${Math.max(tgMs > 0 ? 3 : 0, (tgMs / maxTotal) * 100).toFixed(1)}%"></div>` +
+        `<div class="seg-dec" style="height:${Math.max(decMs > 0 ? 3 : 0, (decMs / maxTotal) * 100).toFixed(1)}%"></div>` +
+        `<div class="seg-res" style="height:${Math.max(resMs > 0 ? 3 : 0, (resMs / maxTotal) * 100).toFixed(1)}%"></div>`;
+      col.addEventListener('mouseenter', (e) => {
+        showTooltip(e, `Request · task=${(r.task_hash || '—').slice(0, 12)}`, [
+          ['Hit Rate', `${(r.hit_pct ?? 0).toFixed(1)}% (${r.cached_tokens}/${r.prompt_tokens})`],
+          ['TTFB', fmtMs(r.ttfb_ms)],
+          ['Restore', fmtMs(resMs)],
+          ['Decode (PP)', fmtMs(decMs)],
+          ['Generation (TG)', `${fmtMs(tgMs)} (${r.completion_tokens || 0} tok)`],
+        ]);
+      });
+      col.addEventListener('mousemove', moveTooltip);
+      col.addEventListener('mouseleave', hideTooltip);
+      elRecentBars.appendChild(col);
+    }
+  }
+
+  function renderTasksTable(byTask) {
+    const entries = Object.entries(byTask).sort((a, b) => (b[1].requests || 0) - (a[1].requests || 0));
+    if (!entries.length) {
+      elTasksTbody.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center; padding:16px;">No tasks recorded yet.</td></tr>';
+      return;
+    }
+    elTasksTbody.innerHTML = '';
+    for (const [th, t] of entries) {
+      const tr = document.createElement('tr');
+      if (state.selectedTask === th) tr.className = 'selected';
+      const hitColor = (t.hit_pct || 0) >= 75 ? 'var(--hit-fg)' : (t.hit_pct || 0) >= 40 ? 'var(--pp-fg)' : 'var(--miss-fg)';
+      tr.innerHTML =
+        `<td>${escapeHtml(th.slice(0, 12))}</td>` +
+        `<td>${t.requests || 0}</td>` +
+        `<td style="color:${hitColor};">${(t.hit_pct ?? 0).toFixed(1)}%</td>` +
+        `<td>${fmtMs(t.ttfb_ms?.p50)}</td>` +
+        `<td>${(t.evicted_mib ?? 0).toFixed(1)}M</td>`;
+      tr.addEventListener('click', () => {
+        state.selectedTask = state.selectedTask === th ? null : th;
+        $('task-filter-hint').textContent = state.selectedTask
+          ? `filtering logs: ${state.selectedTask.slice(0, 12)} (click to clear)`
+          : 'click row to filter logs';
+        renderTasksTable(byTask);
+        renderLogs();
+      });
+      elTasksTbody.appendChild(tr);
+    }
+  }
+
+  function appendLog(item) {
+    state.logs.push(item);
+    if (state.logs.length > 250) state.logs.shift();
+    if (state.selectedTask && !item.message.includes(state.selectedTask.slice(0, 12))) return;
+    elLogBox.appendChild(buildLogNode(item));
+    while (elLogBox.children.length > 250) elLogBox.firstChild.remove();
+    if (state.autoScroll) elLogBox.scrollTop = elLogBox.scrollHeight;
+  }
+
+  function buildLogNode(item) {
+    const div = document.createElement('div');
+    div.className = 'log-line';
+    const d = new Date((item.timestamp || 0) * 1000);
+    const ts = isNaN(d.getTime()) ? '' : d.toTimeString().slice(0, 8);
+    const msg = item.message || '';
+    let tagCls = '';
+    if (msg.startsWith('[kv')) tagCls = 'tag-kv';
+    else if (msg.startsWith('[pp')) tagCls = 'tag-pp';
+    else if (msg.startsWith('[tg')) tagCls = 'tag-tg';
+    else if (msg.startsWith('[cache')) tagCls = 'tag-cache';
+    const splitIdx = msg.indexOf(']');
+    if (tagCls && splitIdx > 0) {
+      div.innerHTML =
+        `<span class="log-ts">${ts}</span>` +
+        `<span class="${tagCls}">${escapeHtml(msg.slice(0, splitIdx + 1))}</span>` +
+        `${escapeHtml(msg.slice(splitIdx + 1))}`;
+    } else {
+      div.innerHTML = `<span class="log-ts">${ts}</span>${escapeHtml(msg)}`;
+    }
+    return div;
+  }
+
+  function renderLogs() {
+    elLogBox.innerHTML = '';
+    const filter = state.selectedTask ? state.selectedTask.slice(0, 12) : null;
+    for (const item of state.logs) {
+      if (filter && !item.message.includes(filter)) continue;
+      elLogBox.appendChild(buildLogNode(item));
+    }
+    if (state.autoScroll) elLogBox.scrollTop = elLogBox.scrollHeight;
+  }
+
+  // SSE Connections
+  function connectMetrics() {
+    if (state.metricsEs) state.metricsEs.close();
+    elMetricsDot.className = 'dot warn';
+    const es = new EventSource('/v1/metrics/stream?recent=24');
+    state.metricsEs = es;
+    es.onopen = () => { elMetricsDot.className = 'dot ok'; };
+    es.onerror = () => { elMetricsDot.className = 'dot err'; };
+    es.addEventListener('metrics', (e) => {
+      if (state.paused) return;
+      try { applyMetrics(JSON.parse(e.data)); } catch (_) {}
+    });
+  }
+
+  function connectLogs() {
+    if (state.logsEs) state.logsEs.close();
+    elLogsDot.className = 'dot warn';
+    const es = new EventSource(`/v1/logs/stream?tail=40&level=${encodeURIComponent(state.logLevel)}`);
+    state.logsEs = es;
+    es.onopen = () => { elLogsDot.className = 'dot ok'; };
+    es.onerror = () => { elLogsDot.className = 'dot err'; };
+    es.addEventListener('log', (e) => {
+      if (state.paused) return;
+      try {
+        const data = JSON.parse(e.data);
+        appendLog(data);
+        if (data.event) handleStructuredEvent(data.event, data.seq);
+      } catch (_) {}
+    });
+  }
+
+  // Controls
+  $('btn-pause').addEventListener('click', (e) => {
+    state.paused = !state.paused;
+    e.target.textContent = state.paused ? 'Resume' : 'Pause';
+    e.target.classList.toggle('active', state.paused);
+  });
+
+  $('btn-reset').addEventListener('click', async () => {
+    try { await fetch('/v1/metrics/reset', { method: 'POST' }); } catch (_) {}
+  });
+
+  $('btn-clear-kv').addEventListener('click', async () => {
+    try {
+      await fetch('/v1/kv/clear', { method: 'POST' });
+      state.cacheBlocks = [];
+      state.hitIds.clear();
+      state.newAdmitIds.clear();
+      state.evictingIds.clear();
+      renderCacheGrid();
+    } catch (_) {}
+  });
+
+  $('btn-level').addEventListener('click', (e) => {
+    state.logLevel = state.logLevel === 'INFO' ? 'DEBUG' : 'INFO';
+    e.target.textContent = `Level: ${state.logLevel}`;
+    state.logs = [];
+    renderLogs();
+    connectLogs();
+  });
+
+  $('btn-autoscroll').addEventListener('click', (e) => {
+    state.autoScroll = !state.autoScroll;
+    e.target.textContent = `Auto-scroll: ${state.autoScroll ? 'ON' : 'OFF'}`;
+    e.target.classList.toggle('active', state.autoScroll);
+  });
+
+  $('btn-clear-logs').addEventListener('click', () => {
+    state.logs = [];
+    renderLogs();
+  });
+
+  connectMetrics();
+  connectLogs();
+})();
+</script>
+</body>
+</html>

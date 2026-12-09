@@ -1,0 +1,74 @@
+add_library(covas_native SHARED
+    src/backend.cpp
+    src/model.cpp
+    src/context.cpp
+    src/sampler.cpp
+    src/chat.cpp
+)
+add_library(covas::native ALIAS covas_native)
+
+target_include_directories(covas_native
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_SOURCE_DIR}/third_party/llama.cpp/src
+)
+
+target_link_libraries(covas_native
+    PUBLIC
+        llama
+    PRIVATE
+        llama-common
+)
+
+target_compile_definitions(covas_native PRIVATE COVAS_BUILDING_SHARED)
+
+set_target_properties(covas_native PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+)
+
+if(APPLE)
+    set_target_properties(covas_native PROPERTIES INSTALL_RPATH "@loader_path")
+elseif(UNIX)
+    set_target_properties(covas_native PROPERTIES INSTALL_RPATH "$ORIGIN")
+endif()
+
+if(COVAS_BUILD_PYTHON)
+    find_package(Python 3.11 COMPONENTS Interpreter Development.Module REQUIRED)
+
+    execute_process(
+        COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        OUTPUT_VARIABLE nanobind_DIR
+        RESULT_VARIABLE _nb_rc
+    )
+    if(NOT _nb_rc EQUAL 0)
+        message(FATAL_ERROR "Failed to locate nanobind cmake directory via ${Python_EXECUTABLE}")
+    endif()
+    list(APPEND CMAKE_PREFIX_PATH "${nanobind_DIR}")
+    find_package(nanobind CONFIG REQUIRED)
+
+    nanobind_add_module(_native NB_STATIC bindings/module.cpp)
+    target_link_libraries(_native PRIVATE covas_native)
+
+    if(APPLE)
+        set_target_properties(_native PROPERTIES INSTALL_RPATH "@loader_path/_lib")
+    elseif(UNIX)
+        set_target_properties(_native PROPERTIES INSTALL_RPATH "$ORIGIN/_lib")
+    endif()
+
+    install(TARGETS _native
+        LIBRARY DESTINATION covas_inference COMPONENT covas_python
+    )
+endif()
+
+if(COVAS_BUILD_TESTS)
+    add_executable(covas_native_tests tests/test_native_core.cpp)
+    target_link_libraries(covas_native_tests PRIVATE covas_native)
+    if(APPLE)
+        set_target_properties(covas_native_tests PROPERTIES BUILD_RPATH_USE_ORIGIN ON)
+    elseif(UNIX)
+        set_target_properties(covas_native_tests PROPERTIES BUILD_RPATH_USE_ORIGIN ON)
+    endif()
+endif()
