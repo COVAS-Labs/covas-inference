@@ -10,7 +10,47 @@
 #include "covas/model.hpp"
 #include "covas/types.hpp"
 
+struct llama_state_device;
+
 namespace covas {
+
+class Context;
+
+/// Self-contained sequence state snapshot (full, ATTN_ONLY, or PARTIAL_ONLY)
+/// backed by either device VRAM (`llama_state_device`) or host RAM, with
+/// in-place migration (`to_ram()` / `to_vram()`) and deterministic `release()`.
+class COVAS_API StateBlob {
+public:
+    StateBlob() = default;
+    StateBlob(llama_state_device* dev, uint32_t flags) noexcept;
+    StateBlob(std::vector<uint8_t> host_bytes, uint32_t flags) noexcept;
+    ~StateBlob();
+
+    StateBlob(const StateBlob&) = delete;
+    StateBlob& operator=(const StateBlob&) = delete;
+    StateBlob(StateBlob&& other) noexcept;
+    StateBlob& operator=(StateBlob&& other) noexcept;
+
+    std::string storage() const;
+    bool is_on_device() const noexcept;
+    size_t size_bytes() const noexcept;
+    size_t vram_bytes() const noexcept;
+    size_t ram_bytes() const noexcept;
+    uint32_t flags() const noexcept { return flags_; }
+    bool empty() const noexcept;
+
+    bool to_ram();
+    bool to_vram(Context* ctx = nullptr, int32_t staging_seq_id = -1);
+    void release() noexcept;
+
+    const llama_state_device* raw_device() const noexcept { return dev_; }
+    const std::vector<uint8_t>& raw_host_bytes() const noexcept { return host_bytes_; }
+
+private:
+    llama_state_device* dev_ = nullptr;
+    std::vector<uint8_t> host_bytes_;
+    uint32_t flags_ = LLAMA_STATE_SEQ_FLAGS_NONE;
+};
 
 /// Non-copyable RAII wrapper around llama_context, reusable llama_batch_ext,
 /// KV/memory management primitives, and sequence state serialization.
@@ -70,6 +110,16 @@ public:
         int32_t dest_seq_id,
         const uint8_t* data,
         size_t size,
+        uint32_t flags = LLAMA_STATE_SEQ_FLAGS_NONE
+    );
+    std::shared_ptr<StateBlob> state_seq_save_blob(
+        int32_t seq_id,
+        uint32_t flags = LLAMA_STATE_SEQ_FLAGS_NONE,
+        const std::string& storage = "ram"
+    );
+    size_t state_seq_load_blob(
+        int32_t dest_seq_id,
+        const StateBlob& blob,
         uint32_t flags = LLAMA_STATE_SEQ_FLAGS_NONE
     );
     size_t state_seq_save_file(

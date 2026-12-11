@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(covas_inference VERSION 0.1.0 LANGUAGES C CXX)
+project(covas_inference VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -72,6 +72,27 @@ set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "Disable upstream llama.cpp examples" FO
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "Disable upstream llama-server" FORCE)
 set(LLAMA_BUILD_APP OFF CACHE BOOL "Disable upstream llama app" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "Disable OpenSSL in upstream llama.cpp" FORCE)
+
+# Ensure required COVAS state-extension patches are applied to third_party/llama.cpp
+set(_covas_llama_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp")
+set(_covas_llama_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/llama.cpp-covas-state-ext.patch")
+if(EXISTS "${_covas_llama_dir}/include/llama.h")
+    file(READ "${_covas_llama_dir}/include/llama.h" _covas_llama_h)
+    string(FIND "${_covas_llama_h}" "LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY" _covas_has_patch)
+    if(_covas_has_patch EQUAL -1 AND EXISTS "${_covas_llama_patch}")
+        find_package(Git REQUIRED)
+        message(STATUS "covas_inference: applying patches/llama.cpp-covas-state-ext.patch to third_party/llama.cpp")
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" apply --whitespace=nowarn "${_covas_llama_patch}"
+            WORKING_DIRECTORY "${_covas_llama_dir}"
+            RESULT_VARIABLE _covas_patch_rc
+            ERROR_VARIABLE _covas_patch_err
+        )
+        if(NOT _covas_patch_rc EQUAL 0)
+            message(FATAL_ERROR "Failed to apply ${_covas_llama_patch}: ${_covas_patch_err}")
+        endif()
+    endif()
+endif()
 
 add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
 add_subdirectory(native)

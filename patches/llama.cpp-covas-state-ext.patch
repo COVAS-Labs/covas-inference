@@ -1,0 +1,374 @@
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a8..d4d4242 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -935,6 +935,9 @@ extern "C" {
+ // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
+ #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
+ 
++// work only with attention KV cache (skip recurrent/SSM state on hybrid models)
++#define LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY 4
++
+     typedef uint32_t llama_state_seq_flags;
+ 
+     LLAMA_API size_t llama_state_seq_get_size_ext(
+@@ -956,6 +959,33 @@ extern "C" {
+                     llama_seq_id   dest_seq_id,
+            llama_state_seq_flags   flags);
+ 
++    // Independent on-device (VRAM) sequence state blob that can be migrated
++    // between device VRAM and host RAM without occupying a live KV sequence slot.
++    struct llama_state_device;
++
++    LLAMA_API struct llama_state_device * llama_state_seq_save_device(
++            struct llama_context * ctx,
++                    llama_seq_id   seq_id,
++           llama_state_seq_flags   flags);
++
++    LLAMA_API bool llama_state_seq_load_device(
++            struct llama_context * ctx,
++                    llama_seq_id   dest_seq_id,
++      const struct llama_state_device * state,
++           llama_state_seq_flags   flags);
++
++    LLAMA_API bool llama_state_device_to_host(struct llama_state_device * state);
++
++    LLAMA_API bool llama_state_device_to_device(struct llama_state_device * state);
++
++    LLAMA_API bool llama_state_device_is_on_device(const struct llama_state_device * state);
++
++    LLAMA_API size_t llama_state_device_n_bytes(const struct llama_state_device * state);
++
++    LLAMA_API size_t llama_state_device_meta_bytes(const struct llama_state_device * state);
++
++    LLAMA_API void llama_state_device_free(struct llama_state_device * state);
++
+     //
+     // Decoding
+     //
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8de28ed..3c34534 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3596,7 +3596,7 @@ public:
+ 
+                     mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
+ 
+-                    LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
++                    LLAMA_LOG_DEBUG("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
+                 } else {
+                     //LLAMA_LOG_INFO("%s: reallocating tensors in '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
+ 
+@@ -3946,6 +3946,244 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
+     }
+ }
+ 
++struct llama_state_device {
++    std::vector<uint8_t> meta;
++    llama_memory_buffers mbufs;
++    std::map<ggml_backend_buffer_type_t, std::vector<uint8_t>> host_payloads;
++    size_t tensor_bytes = 0;
++    bool on_device = true;
++};
++
++class llama_io_read_host_payload : public llama_io_read_i {
++public:
++    llama_io_read_host_payload(
++        const uint8_t * p,
++        size_t len,
++        const std::map<ggml_backend_buffer_type_t, std::vector<uint8_t>> & payloads
++    ) : ptr(p), buf_size(len), payloads(payloads) {}
++
++    ~llama_io_read_host_payload() {
++        std::map<ggml_backend_buffer_type_t, size_t> cursors;
++        for (const auto & rinfo : rinfos) {
++            auto * buft = ggml_backend_buffer_get_type(rinfo.tensor->buffer);
++            const auto & payload = payloads.at(buft);
++            size_t & off = cursors[buft];
++            if (off + rinfo.size > payload.size()) {
++                GGML_ABORT("%s: host payload underflow\n", __func__);
++            }
++            if (rinfo.size > 0) {
++                ggml_backend_tensor_set(rinfo.tensor, payload.data() + off, rinfo.offset, rinfo.size);
++                off += rinfo.size;
++            }
++        }
++    }
++
++    void read(void * dst, size_t size) override {
++        if (size > buf_size) {
++            throw std::runtime_error("unexpectedly reached end of buffer");
++        }
++        memcpy(dst, ptr, size);
++        ptr += size;
++        size_read += size;
++        buf_size -= size;
++    }
++
++    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
++        rinfos.push_back({tensor, size, offset});
++    }
++
++    void discard() override {
++        rinfos.clear();
++    }
++
++    size_t n_bytes() override {
++        return size_read;
++    }
++
++private:
++    const uint8_t * ptr;
++    size_t buf_size = 0;
++    size_t size_read = 0;
++
++    struct read_info {
++        ggml_tensor * tensor;
++        size_t size;
++        size_t offset;
++    };
++    std::vector<read_info> rinfos;
++    const std::map<ggml_backend_buffer_type_t, std::vector<uint8_t>> & payloads;
++};
++
++struct llama_state_device * llama_state_seq_save_device(
++        struct llama_context * ctx,
++                llama_seq_id   seq_id,
++       llama_state_seq_flags   flags) {
++    if (!ctx) {
++        return nullptr;
++    }
++    const llama_state_seq_flags dev_flags = flags | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
++    const size_t meta_size = ctx->state_seq_get_size(seq_id, dev_flags);
++    if (meta_size == 0) {
++        return nullptr;
++    }
++
++    auto state = std::make_unique<llama_state_device>();
++    state->meta.resize(meta_size);
++
++    size_t n_written = 0;
++    try {
++        llama_io_write_device io(state->meta.data(), state->meta.size(), state->mbufs);
++        io.write(&io_magic, sizeof(io_magic));
++        io.write(&seq_id, sizeof(seq_id));
++        n_written = ctx->state_seq_write_data(io, seq_id, dev_flags);
++    } catch (const std::exception & err) {
++        LLAMA_LOG_ERROR("%s: error saving device state: %s\n", __func__, err.what());
++        return nullptr;
++    }
++    if (n_written == 0) {
++        return nullptr;
++    }
++
++    state->tensor_bytes = 0;
++    for (const auto & [buft, mbuf] : state->mbufs) {
++        GGML_UNUSED(buft);
++        state->tensor_bytes += mbuf.total_size;
++    }
++    state->on_device = true;
++    return state.release();
++}
++
++bool llama_state_seq_load_device(
++        struct llama_context * ctx,
++                llama_seq_id   dest_seq_id,
++  const struct llama_state_device * state,
++       llama_state_seq_flags   flags) {
++    if (!ctx || !state || state->meta.empty()) {
++        return false;
++    }
++    const llama_state_seq_flags dev_flags = flags | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
++    try {
++        std::unique_ptr<llama_io_read_i> io;
++        if (state->on_device) {
++            io = std::make_unique<llama_io_read_device>(
++                state->meta.data(), state->meta.size(), state->mbufs
++            );
++        } else {
++            io = std::make_unique<llama_io_read_host_payload>(
++                state->meta.data(), state->meta.size(), state->host_payloads
++            );
++        }
++
++        uint32_t magic_read = 0;
++        io->read(&magic_read, sizeof(magic_read));
++        if (magic_read != io_magic) {
++            throw std::runtime_error("wrong sequence state magic");
++        }
++        llama_seq_id seq_id_read = 0;
++        io->read(&seq_id_read, sizeof(seq_id_read));
++        GGML_UNUSED(seq_id_read);
++
++        const size_t n_read = ctx->state_seq_read_data(*io, dest_seq_id, dev_flags);
++        return n_read > 0;
++    } catch (const std::exception & err) {
++        LLAMA_LOG_ERROR("%s: error loading device state: %s\n", __func__, err.what());
++        return false;
++    }
++}
++
++bool llama_state_device_to_host(struct llama_state_device * state) {
++    if (!state) {
++        return false;
++    }
++    if (!state->on_device) {
++        return true;
++    }
++    for (auto & [buft, mbuf] : state->mbufs) {
++        std::vector<uint8_t> payload(mbuf.total_size);
++        size_t off = 0;
++        for (ggml_tensor * t : mbuf.cpy) {
++            const size_t nb = ggml_nbytes(t);
++            if (nb > 0) {
++                ggml_backend_tensor_get(t, payload.data() + off, 0, nb);
++                off += nb;
++            }
++        }
++        mbuf.buf.reset();
++        state->host_payloads[buft] = std::move(payload);
++    }
++    state->on_device = false;
++    return true;
++}
++
++bool llama_state_device_to_device(struct llama_state_device * state) {
++    if (!state) {
++        return false;
++    }
++    if (state->on_device) {
++        return true;
++    }
++    for (auto & [buft, mbuf] : state->mbufs) {
++        auto it = state->host_payloads.find(buft);
++        if (it == state->host_payloads.end()) {
++            return false;
++        }
++        const auto & payload = it->second;
++
++        // Rebuild cpy tensors in a fresh ggml_context and allocate on buft
++        ggml_init_params params = {
++            /*.mem_size   =*/ std::max<size_t>(1, mbuf.cpy.size()) * ggml_tensor_overhead(),
++            /*.mem_buffer =*/ NULL,
++            /*.no_alloc   =*/ true,
++        };
++        ggml_context_ptr new_ctx(ggml_init(params));
++        std::vector<ggml_tensor *> new_cpy;
++        new_cpy.reserve(mbuf.cpy.size());
++        for (ggml_tensor * old_t : mbuf.cpy) {
++            new_cpy.push_back(ggml_new_tensor_1d(new_ctx.get(), old_t->type, old_t->ne[0]));
++        }
++
++        ggml_backend_buffer_ptr new_buf(
++            ggml_backend_alloc_ctx_tensors_from_buft(new_ctx.get(), buft)
++        );
++        if (!new_buf && mbuf.total_size > 0) {
++            return false;
++        }
++
++        size_t off = 0;
++        for (ggml_tensor * t : new_cpy) {
++            const size_t nb = ggml_nbytes(t);
++            if (nb > 0) {
++                ggml_backend_tensor_set(t, payload.data() + off, 0, nb);
++                off += nb;
++            }
++        }
++
++        mbuf.org.assign(new_cpy.size(), nullptr);
++        mbuf.cpy = std::move(new_cpy);
++        mbuf.ctx = std::move(new_ctx);
++        mbuf.buf = std::move(new_buf);
++    }
++    state->host_payloads.clear();
++    state->on_device = true;
++    return true;
++}
++
++bool llama_state_device_is_on_device(const struct llama_state_device * state) {
++    return state != nullptr && state->on_device;
++}
++
++size_t llama_state_device_n_bytes(const struct llama_state_device * state) {
++    return state ? state->tensor_bytes : 0;
++}
++
++size_t llama_state_device_meta_bytes(const struct llama_state_device * state) {
++    return state ? state->meta.size() : 0;
++}
++
++void llama_state_device_free(struct llama_state_device * state) {
++    delete state;
++}
++
+ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+     llama_file file(filepath, "rb");
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..a324c34 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -181,6 +181,11 @@ struct llama_context {
+     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
+     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
+ 
++    friend struct llama_state_device * llama_state_seq_save_device(
++            struct llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags);
++    friend bool llama_state_seq_load_device(
++            struct llama_context * ctx, llama_seq_id dest_seq_id, const struct llama_state_device * state, llama_state_seq_flags flags);
++
+     bool state_load_file(
+             const char * filepath,
+            llama_token * tokens_out,
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 80742ed..aa7128a 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -617,7 +617,11 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
+     }
+ 
+     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+-    GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_add() is only supported for n_pos_per_embd() == 1");
++    GGML_ASSERT(
++        (hparams.n_pos_per_embd() == 1 ||
++         hparams.rope_type == LLAMA_ROPE_TYPE_MROPE ||
++         hparams.rope_type == LLAMA_ROPE_TYPE_IMROPE) &&
++        "seq_add() is only supported for n_pos_per_embd() == 1 or M-RoPE/IMRoPE text shifts");
+ 
+     auto & cells = v_cells[seq_to_stream[seq_id]];
+     auto & head  = v_heads[seq_to_stream[seq_id]];
+@@ -1246,7 +1250,9 @@ bool llama_kv_cache::get_can_shift() const {
+     if (model.arch == LLM_ARCH_STEP35) {
+         return false;
+     }
+-    if (hparams.n_pos_per_embd() > 1) {
++    if (hparams.n_pos_per_embd() > 1 &&
++        hparams.rope_type != LLAMA_ROPE_TYPE_MROPE &&
++        hparams.rope_type != LLAMA_ROPE_TYPE_IMROPE) {
+         return false;
+     }
+     return true;
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index a93e256..6b8bc27 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -192,12 +192,18 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdo
+ 
+ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+     mem_attn->state_write(io, seq_id, flags);
+-    mem_recr->state_write(io, seq_id, flags);
++    if (!(flags & LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY)) {
++        mem_recr->state_write(io, seq_id, flags);
++    }
+ }
+ 
+ void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+     mem_attn->state_read(io, seq_id, flags);
+ 
++    if (flags & LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY) {
++        return;
++    }
++
+     try {
+         mem_recr->state_read(io, seq_id, flags);
+     } catch (...) {

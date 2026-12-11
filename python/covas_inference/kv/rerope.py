@@ -13,11 +13,18 @@ from covas_inference import _native
 from covas_inference.kv.types import (
     CachedMessageEntry,
     CachePruningConfig,
+    CacheStorage,
     FinalizeResult,
+    KvStateData,
     PrefillResult,
     PruneResult,
     SegmentCacheEvent,
     TaskKvCache,
+    load_seq_state,
+    release_state,
+    save_seq_state,
+    state_size_bytes,
+    state_storage,
 )
 from covas_inference.prompt.types import CompiledPrompt, PromptSegment, hash_message
 
@@ -52,9 +59,12 @@ class ReRopeKvCacheManager:
         pruning: CachePruningConfig | None = None,
         *,
         max_tokens_per_chunk: int = 256,
+        storage: CacheStorage = "ram",
         wall_clock: Callable[[], float] | None = None,
         monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
+        if storage not in ("ram", "vram"):
+            raise ValueError(f"storage must be 'ram' or 'vram', got {storage!r}")
         if max_tokens_per_chunk < 0:
             raise ValueError("max_tokens_per_chunk must be >= 0")
         if not ctx.kv_unified:
@@ -73,6 +83,7 @@ class ReRopeKvCacheManager:
         self._ctx = ctx
         self._pruning = pruning or CachePruningConfig()
         self._max_tokens_per_chunk = max_tokens_per_chunk
+        self._storage: CacheStorage = storage
         self._n_swa = int(getattr(model_info, "n_swa", 0) or 0)
         self._wall_clock = wall_clock or time.time
         self._monotonic_clock = monotonic_clock or time.monotonic
@@ -641,8 +652,10 @@ class ReRopeKvCacheManager:
                             self._ctx.kv_seq_cp(seq_id, staging_seq, p_start, p_end)
                             b = self._ctx.kv_seq_bounds(staging_seq)
                             if not b.empty and b.pos_min == p_start and b.pos_max == p_end - 1:
-                                pre_serialized_kv[p_seg.content_hash] = (
-                                    self._ctx.state_seq_get_bytes(staging_seq)
+                                pre_serialized_kv[p_seg.content_hash] = save_seq_state(
+                                    self._ctx,
+                                    staging_seq,
+                                    storage=self._storage,
                                 )
                             self._ctx.kv_seq_rm(staging_seq, -1, -1)
                     pending_new_segs.clear()
@@ -668,7 +681,7 @@ class ReRopeKvCacheManager:
 
                 delta = seg_start - entry.base_pos
                 t_res = time.perf_counter()
-                self._ctx.state_seq_set_bytes(staging_seq, entry.kv_bytes)
+                load_seq_state(self._ctx, staging_seq, entry.kv_bytes)
                 if delta != 0:
                     self._ctx.kv_seq_add(staging_seq, -1, -1, delta)
                     needs_rerope_flush = True
@@ -979,6 +992,7 @@ class ReRopeKvCacheManager:
                 if removed is None:
                     continue
                 ev_bytes = removed.size_bytes
+                removed.release()
                 task.evicted_entries += 1
                 task.evicted_bytes += ev_bytes
                 self._total_evicted_entries += 1
@@ -1189,11 +1203,17 @@ class ReRopeKvCacheManager:
                         continue
 
                 t_ser = time.perf_counter()
-                kv_bytes = self._ctx.state_seq_get_bytes(scratch_seq)
+                kv_bytes: KvStateData = save_seq_state(
+                    self._ctx,
+                    scratch_seq,
+                    storage=self._storage,
+                )
                 serialize_ms += (time.perf_counter() - t_ser) * 1000.0
                 self._ctx.kv_seq_rm(scratch_seq, -1, -1)
 
-            if self._pruning.max_bytes > 0 and len(kv_bytes) > self._pruning.max_bytes:
+            kv_size = state_size_bytes(kv_bytes)
+            if self._pruning.max_bytes > 0 and kv_size > self._pruning.max_bytes:
+                release_state(kv_bytes)
                 skipped_oversized += 1
                 continue
 
@@ -1218,8 +1238,8 @@ class ReRopeKvCacheManager:
                 insert_order=ins_order,
             )
             if is_pinned or g_freq >= 2:
-                proven_active_bytes += len(kv_bytes)
-            stored_sizes[seg.content_hash] = len(kv_bytes)
+                proven_active_bytes += kv_size
+            stored_sizes[seg.content_hash] = kv_size
             stored_timestamps[seg.content_hash] = (now_wall, now_wall)
             stored_items.append(
                 {
@@ -1230,13 +1250,14 @@ class ReRopeKvCacheManager:
                     "name": seg.name,
                     "role": seg.role,
                     "n_tokens": len(seg.tokens),
-                    "size_bytes": len(kv_bytes),
+                    "size_bytes": kv_size,
+                    "storage": state_storage(kv_bytes),
                     "reuse_count": 0,
                     "pinned": is_pinned,
                     "insert_order": ins_order,
                 }
             )
-            stored_bytes += len(kv_bytes)
+            stored_bytes += kv_size
 
         if stored_sizes:
             task_cache.last_used_at = now_wall
@@ -1350,7 +1371,10 @@ class ReRopeKvCacheManager:
 
     def clear(self, seq_id: int | None = None, task_hash: str | None = None) -> None:
         if task_hash is not None:
-            self._tasks.pop(task_hash, None)
+            removed_task = self._tasks.pop(task_hash, None)
+            if removed_task is not None:
+                for entry in removed_task.entries.values():
+                    entry.release()
             for k in [k for k in self._ghost_freq if k[0] == task_hash]:
                 self._ghost_freq.pop(k, None)
             return
@@ -1359,6 +1383,9 @@ class ReRopeKvCacheManager:
             self._ctx.kv_seq_rm(seq_id, -1, -1)
             return
         self._ctx.kv_clear(False)
+        for task in self._tasks.values():
+            for entry in task.entries.values():
+                entry.release()
         self._tasks.clear()
         self._ghost_freq.clear()
 
@@ -1395,6 +1422,7 @@ class ReRopeKvCacheManager:
                             "role": entry.role,
                             "n_tokens": entry.n_tokens,
                             "size_bytes": entry.size_bytes,
+                            "storage": entry.storage,
                             "reuse_count": entry.reuse_count,
                             "pinned": entry.pinned,
                             "insert_order": entry.insert_order,
@@ -1420,6 +1448,7 @@ class ReRopeKvCacheManager:
                         "n_tokens": entry.n_tokens,
                         "base_pos": entry.base_pos,
                         "size_bytes": entry.size_bytes,
+                        "storage": entry.storage,
                         "reuse_count": entry.reuse_count,
                         "first_inserted_at": entry.first_inserted_at,
                         "last_used_at": entry.last_used_at,
@@ -1442,9 +1471,18 @@ class ReRopeKvCacheManager:
 
         blocks_raw.sort(key=lambda item: (item[0], item[1]))
         blocks_out = [item[2] for item in blocks_raw]
+        total_ram_bytes = sum(
+            entry.ram_bytes for task in self._tasks.values() for entry in task.entries.values()
+        )
+        total_vram_bytes = sum(
+            entry.vram_bytes for task in self._tasks.values() for entry in task.entries.values()
+        )
 
         return {
             "mode": "rerope",
+            "storage": self._storage,
+            "ram_bytes": total_ram_bytes,
+            "vram_bytes": total_vram_bytes,
             "n_ctx": self._ctx.n_ctx,
             "n_ctx_seq": self._ctx.n_ctx_seq,
             "n_seq_max": self._ctx.n_seq_max,

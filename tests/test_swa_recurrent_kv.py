@@ -10,6 +10,7 @@ from covas_inference.config import ServerSettings
 from covas_inference.engine import InferenceEngine
 from covas_inference.kv import (
     CachePruningConfig,
+    HybridReRopeKvCacheManager,
     PrefixKvCacheManager,
     ReRopeKvCacheManager,
 )
@@ -480,3 +481,235 @@ def test_hybrid_append_rollback_and_mode_switch_with_checkpoints_and_snapshots()
     kv.clear()
     assert kv.stats()["snapshot_entries"] == 0
     assert kv.stats()["active_slots"] == []
+
+
+class _FakeHybridSplitContext(_FakeHybridRecurrentContext):
+    """Extends `_FakeHybridRecurrentContext` with `ATTN_ONLY`, `kv_seq_cp`, `kv_seq_add`,
+    and `kv_update` matching `llama_memory_hybrid` + `llama_memory_recurrent` semantics.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(is_recurrent=False, is_hybrid=True)
+        self.n_batch = 512
+        self.n_ubatch = 512
+        # Per-seq attention positions set + optional recurrent cell pos
+        self._attn: dict[int, set[int]] = {}
+        self._recr: dict[int, int | None] = {}
+        self.attn_saves = 0
+        self.attn_restores = 0
+        self.seq_adds: list[tuple[int, int, int, int]] = []
+        self.kv_updates = 0
+
+    def _sync_parent(self, seq_id: int) -> None:
+        pos_set = self._attn.get(seq_id, set())
+        rpos = self._recr.get(seq_id)
+        if not pos_set and rpos is None:
+            self._seqs.pop(seq_id, None)
+        else:
+            attn_len = (max(pos_set) + 1) if pos_set else 0
+            self._seqs[seq_id] = (attn_len, rpos if rpos is not None else -1)
+
+    def kv_clear(self, clear_data: bool = False) -> None:
+        super().kv_clear(clear_data)
+        self._attn.clear()
+        self._recr.clear()
+
+    def kv_seq_rm(self, seq_id: int, p0: int = -1, p1: int = -1) -> bool:
+        if p0 < 0 and p1 < 0:
+            self._attn.pop(seq_id, None)
+            self._recr.pop(seq_id, None)
+            self._seqs.pop(seq_id, None)
+            return True
+        pos_set = self._attn.get(seq_id, set())
+        rpos = self._recr.get(seq_id)
+        if p0 == 0 and p1 < 0:
+            self._attn.pop(seq_id, None)
+            self._recr.pop(seq_id, None)
+            self._seqs.pop(seq_id, None)
+            return True
+        lo = 0 if p0 < 0 else p0
+        hi = 10**9 if p1 < 0 else p1
+        if rpos is not None and lo <= rpos < hi:
+            return False
+        self._attn[seq_id] = {p for p in pos_set if not (lo <= p < hi)}
+        self._sync_parent(seq_id)
+        return True
+
+    def kv_seq_cp(self, src_seq_id: int, dst_seq_id: int, p0: int = -1, p1: int = -1) -> None:
+        lo = 0 if p0 < 0 else p0
+        hi = 10**9 if p1 < 0 else p1
+        src_pos = self._attn.get(src_seq_id, set())
+        dst_pos = self._attn.setdefault(dst_seq_id, set())
+        for p in src_pos:
+            if lo <= p < hi:
+                dst_pos.add(p)
+        # Faithful llama_memory_recurrent::seq_cp quirk: always overwrites dst's recurrent cell
+        # with src's recurrent cell (clearing dst's recurrent cell if src has none)!
+        self._recr[dst_seq_id] = self._recr.get(src_seq_id)
+        self._sync_parent(dst_seq_id)
+
+    def kv_seq_add(self, seq_id: int, p0: int, p1: int, delta: int) -> None:
+        self.seq_adds.append((seq_id, p0, p1, delta))
+        lo = 0 if p0 < 0 else p0
+        hi = 10**9 if p1 < 0 else p1
+        if seq_id in self._attn:
+            self._attn[seq_id] = {
+                (p + delta if lo <= p < hi else p) for p in self._attn[seq_id]
+            }
+        rpos = self._recr.get(seq_id)
+        if rpos is not None and lo <= rpos < hi:
+            self._recr[seq_id] = rpos + delta
+        self._sync_parent(seq_id)
+
+    def kv_update(self, optimize: bool = False) -> bool:
+        self.kv_updates += 1
+        return True
+
+    def decode_tokens(
+        self,
+        tokens: list[int],
+        start_pos: int,
+        seq_id: int = 0,
+        output_last_logits: bool = True,
+    ) -> int:
+        self.decode_calls.append((seq_id, start_pos, len(tokens)))
+        pos_set = self._attn.setdefault(seq_id, set())
+        for p in range(start_pos, start_pos + len(tokens)):
+            pos_set.add(p)
+        self._recr[seq_id] = start_pos + len(tokens) - 1
+        self._sync_parent(seq_id)
+        return 0
+
+    def state_seq_get_bytes(self, seq_id: int, flags: int = 0) -> bytes:
+        pos_set = sorted(self._attn.get(seq_id, set()))
+        rpos = self._recr.get(seq_id)
+        if flags == _native.STATE_SEQ_FLAG_ATTN_ONLY:
+            self.attn_saves += 1
+            if not pos_set:
+                return b""
+            return f"ATTN:{pos_set[0]}:{pos_set[-1]}:{len(pos_set)}".encode()
+        if flags == _native.STATE_SEQ_FLAG_PARTIAL_ONLY:
+            self.partial_saves += 1
+            if rpos is None:
+                return b""
+            return f"PARTIAL:{rpos}".encode()
+        self.full_saves += 1
+        return f"FULL:{len(pos_set)}:{rpos}".encode()
+
+    def state_seq_set_bytes(self, dest_seq_id: int, data: bytes, flags: int = 0) -> int:
+        text = data.decode()
+        if flags == _native.STATE_SEQ_FLAG_ATTN_ONLY:
+            assert text.startswith("ATTN:")
+            _, p0_s, p1_s, _ = text.split(":")
+            self._attn[dest_seq_id] = set(range(int(p0_s), int(p1_s) + 1))
+            self.attn_restores += 1
+            self._sync_parent(dest_seq_id)
+            return len(data)
+        if flags == _native.STATE_SEQ_FLAG_PARTIAL_ONLY:
+            assert text.startswith("PARTIAL:")
+            self._recr[dest_seq_id] = int(text.split(":")[1])
+            self.partial_restores += 1
+            self._sync_parent(dest_seq_id)
+            return len(data)
+        return super().state_seq_set_bytes(dest_seq_id, data, flags)
+
+
+def test_hybrid_rerope_split_restore_with_early_edit_and_shift() -> None:
+    ctx = _FakeHybridSplitContext()
+    kv = HybridReRopeKvCacheManager(
+        ctx,  # type: ignore[arg-type]
+        replay_window=100,
+    )
+
+    sys_toks = list(range(1, 101))          # 100 tok
+    status_v1 = list(range(1000, 1020))     # 20 tok (volatile)
+    msg1 = list(range(2000, 2200))          # 200 tok
+    msg2 = list(range(3000, 3200))          # 200 tok
+    msg3 = list(range(4000, 4200))          # 200 tok
+    user_q1 = list(range(5000, 5030))       # 30 tok
+    gen = [999, 998]                        # 2 tok
+
+    def _hashed_prompt(
+        specs: list[tuple[str, list[int], bool, bool]],
+        task_hash: str,
+    ) -> CompiledPrompt:
+        tokens: list[int] = []
+        segments: list[PromptSegment] = []
+        for name, toks, cacheable, pinned in specs:
+            tokens.extend(toks)
+            segments.append(
+                PromptSegment(
+                    name=name,
+                    role=name,
+                    text="",
+                    tokens=list(toks),
+                    content_hash=f"{name}:{toks[0]}:{len(toks)}" if cacheable else "",
+                    cacheable=cacheable,
+                    pinned=pinned,
+                )
+            )
+        return CompiledPrompt(
+            formatted_text="",
+            tokens=tokens,
+            segments=segments,
+            task_hash=task_hash,
+        )
+
+    # Turn 1: cold start -> caches ATTN_ONLY chunks + PARTIAL_ONLY recurrent checkpoints
+    p1 = _hashed_prompt(
+        [
+            ("system", sys_toks, True, True),
+            ("status", status_v1, True, False),
+            ("msg1", msg1, True, False),
+            ("msg2", msg2, True, False),
+            ("msg3", msg3, True, False),
+            ("user_q1", user_q1, True, False),
+            ("gen", gen, False, False),
+        ],
+        task_hash="covas_task",
+    )
+    r1 = kv.prefill(p1, seq_id=0, use_cache=True)
+    assert r1.mode == "hybrid_rerope"
+    assert r1.cached_tokens == 0
+    assert r1.decoded_tokens == len(p1.tokens)
+    kv.finalize_request(r1)
+    assert ctx.attn_saves >= 5
+    assert ctx.partial_saves >= 1
+
+    # Turn 2: edit status_v1 -> status_v2 (+15 tokens!) and append user_q2.
+    # msg1, msg2, msg3 shift by delta = +15; all three must be ATTN_ONLY cache hits,
+    # M-RoPE K-shift flushed via kv_update(), and PARTIAL_ONLY recurrent checkpoint
+    # restored AFTER kv_seq_cp with +15 shift!
+    status_v2 = list(range(1500, 1535))     # 35 tok (+15 delta)
+    user_q2 = list(range(6000, 6025))       # 25 tok
+    p2 = _hashed_prompt(
+        [
+            ("system", sys_toks, True, True),
+            ("status", status_v2, True, False),
+            ("msg1", msg1, True, False),
+            ("msg2", msg2, True, False),
+            ("msg3", msg3, True, False),
+            ("user_q1", user_q1, True, False),
+            ("user_q2", user_q2, True, False),
+            ("gen", gen, False, False),
+        ],
+        task_hash="covas_task",
+    )
+    ctx.decode_calls.clear()
+    r2 = kv.prefill(p2, seq_id=0, use_cache=True)
+    # Recurrent state at end of prefill must be at the final token position of p2!
+    assert ctx._recr[0] == len(p2.tokens) - 1
+    # All prompt positions [0 .. len(p2.tokens) - 1] must be populated in mem_attn!
+    assert ctx._attn[0] == set(range(len(p2.tokens)))
+    kv.finalize_request(r2)
+
+    assert r2.cached_tokens >= len(sys_toks) + len(msg1) + len(msg2) + len(msg3)
+    assert r2.decoded_tokens < len(p2.tokens)
+    assert ctx.kv_updates >= 1
+    assert any(delta == 15 for _, _, _, delta in ctx.seq_adds)
+
+    # Clear and verify empty state
+    kv.clear()
+    st = kv.stats()
+    assert st["total_entries"] == 0
+    assert st["recurrent_checkpoints"] == 0

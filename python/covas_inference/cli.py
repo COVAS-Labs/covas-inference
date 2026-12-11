@@ -22,6 +22,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print native backend/GPU info and exit",
     )
+    parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="Run the hardware-independent model/KV/decay probe on --model, print JSON, and exit",
+    )
     parser.add_argument("--model", dest="model_path", help="Path to GGUF model file")
     parser.add_argument("--model-alias", dest="model_alias", help="Public model id for /v1/models")
     parser.add_argument("--host", help="Bind host (default: 127.0.0.1)")
@@ -46,6 +51,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "KV caching strategy (default: rerope; auto-falls back to prefix "
             "on recurrent/hybrid/non-shiftable models)"
+        ),
+    )
+    parser.add_argument(
+        "--kv-cache-storage",
+        choices=["ram", "vram"],
+        help=(
+            "Backing storage for cached KV chunks and checkpoints: 'ram' (host RAM, default) "
+            "or 'vram' (device GPU memory for faster device-to-device restore)"
         ),
     )
     parser.add_argument(
@@ -80,12 +93,26 @@ def _build_parser() -> argparse.ArgumentParser:
     size_group.add_argument(
         "--kv-cache-max-mb",
         type=float,
-        help="Max Re-RoPE KV store size in MiB before pruning (0 = unlimited)",
+        help=(
+            "Max KV cache store size in MiB before pruning "
+            "(default: auto-sized from model KV/recurrent footprint; 0 = unlimited)"
+        ),
     )
     size_group.add_argument(
         "--kv-cache-max-bytes",
         type=int,
-        help="Max Re-RoPE KV store size in bytes before pruning (0 = unlimited)",
+        help=(
+            "Max KV cache store size in bytes before pruning "
+            "(default: auto-sized from model KV/recurrent footprint; 0 = unlimited)"
+        ),
+    )
+    parser.add_argument(
+        "--kv-cache-target-ctx-multiplier",
+        type=float,
+        help=(
+            "Target cached token capacity as a multiple of n_ctx when auto-sizing "
+            "the KV cache budget (default: 1.5)"
+        ),
     )
     parser.add_argument(
         "--kv-cache-max-entries",
@@ -207,7 +234,7 @@ def _settings_from_args(args: argparse.Namespace) -> ServerSettings:
     overrides = {
         k: v
         for k, v in vars(args).items()
-        if k != "info" and v is not None
+        if k not in ("info", "probe") and v is not None
     }
     max_mb = overrides.pop("kv_cache_max_mb", None)
     if max_mb is not None:
@@ -228,6 +255,51 @@ def _configure_logging(level_name: str) -> None:
     pkg_logger.propagate = False
 
 
+def _run_probe(settings: ServerSettings) -> None:
+    if not settings.model_path:
+        raise SystemExit("--probe requires --model /path/to/model.gguf")
+    from pathlib import Path
+
+    from covas_inference.kv import probe_kv_memory_profile
+
+    _native.init_backend()
+    _native.set_log_level(_native.LogLevel.ERROR)
+    model_path = Path(settings.model_path)
+    model = _native.Model.load(
+        _native.ModelConfig(
+            model_path=str(model_path),
+            n_gpu_layers=settings.n_gpu_layers,
+            main_gpu=settings.main_gpu,
+            split_mode=settings.split_mode,
+        )
+    )
+    info = model.info()
+    # Small n_ctx (2048) is enough for both the 2-token KV probe and the 1024-token decay probe.
+    probe_ctx_len = max(2048, min(settings.n_ctx, 4096))
+    ctx = _native.Context(
+        model,
+        _native.ContextConfig(
+            n_ctx=probe_ctx_len,
+            n_batch=min(settings.n_batch, probe_ctx_len),
+            n_ubatch=min(settings.n_ubatch, 512),
+            n_seq_max=2,
+            kv_unified=True,
+            swa_full=settings.swa_full,
+            type_k=settings.type_k,
+            type_v=settings.type_v,
+        ),
+    )
+    prof = probe_kv_memory_profile(
+        ctx,
+        type_k=settings.type_k,
+        type_v=settings.type_v,
+        probe_decay=bool(info.is_hybrid and not info.is_recurrent),
+    )
+    out = prof.to_dict()
+    out["filename"] = model_path.name
+    print(json.dumps(out, indent=2))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -237,6 +309,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     settings = _settings_from_args(args)
+    if args.probe:
+        _run_probe(settings)
+        return 0
     _configure_logging(settings.log_level)
     app = create_app(settings=settings)
     uvicorn.run(

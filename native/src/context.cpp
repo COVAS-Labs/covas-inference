@@ -393,6 +393,147 @@ size_t Context::state_seq_set_bytes(
     return nread;
 }
 
+StateBlob::StateBlob(llama_state_device* dev, uint32_t flags) noexcept
+    : dev_(dev), flags_(flags) {}
+
+StateBlob::StateBlob(std::vector<uint8_t> host_bytes, uint32_t flags) noexcept
+    : host_bytes_(std::move(host_bytes)), flags_(flags) {}
+
+StateBlob::~StateBlob() {
+    release();
+}
+
+StateBlob::StateBlob(StateBlob&& other) noexcept
+    : dev_(other.dev_),
+      host_bytes_(std::move(other.host_bytes_)),
+      flags_(other.flags_) {
+    other.dev_ = nullptr;
+}
+
+StateBlob& StateBlob::operator=(StateBlob&& other) noexcept {
+    if (this != &other) {
+        release();
+        dev_ = other.dev_;
+        host_bytes_ = std::move(other.host_bytes_);
+        flags_ = other.flags_;
+        other.dev_ = nullptr;
+    }
+    return *this;
+}
+
+std::string StateBlob::storage() const {
+    return is_on_device() ? "vram" : "ram";
+}
+
+bool StateBlob::is_on_device() const noexcept {
+    return dev_ != nullptr && llama_state_device_is_on_device(dev_);
+}
+
+size_t StateBlob::size_bytes() const noexcept {
+    if (dev_ != nullptr) {
+        return llama_state_device_n_bytes(dev_) + llama_state_device_meta_bytes(dev_);
+    }
+    return host_bytes_.size();
+}
+
+size_t StateBlob::vram_bytes() const noexcept {
+    if (dev_ != nullptr && llama_state_device_is_on_device(dev_)) {
+        return llama_state_device_n_bytes(dev_);
+    }
+    return 0;
+}
+
+size_t StateBlob::ram_bytes() const noexcept {
+    if (dev_ != nullptr) {
+        const size_t meta = llama_state_device_meta_bytes(dev_);
+        return llama_state_device_is_on_device(dev_)
+            ? meta
+            : (llama_state_device_n_bytes(dev_) + meta);
+    }
+    return host_bytes_.size();
+}
+
+bool StateBlob::empty() const noexcept {
+    return dev_ == nullptr && host_bytes_.empty();
+}
+
+bool StateBlob::to_ram() {
+    if (dev_ != nullptr) {
+        return llama_state_device_to_host(dev_);
+    }
+    return true;
+}
+
+bool StateBlob::to_vram(Context* ctx, int32_t staging_seq_id) {
+    if (dev_ != nullptr) {
+        return llama_state_device_to_device(dev_);
+    }
+    if (host_bytes_.empty() || ctx == nullptr || staging_seq_id < 0) {
+        return false;
+    }
+    ctx->kv_seq_rm(staging_seq_id, -1, -1);
+    ctx->state_seq_set_bytes(staging_seq_id, host_bytes_.data(), host_bytes_.size(), flags_);
+    llama_state_device* new_dev = llama_state_seq_save_device(ctx->raw(), staging_seq_id, flags_);
+    ctx->kv_seq_rm(staging_seq_id, -1, -1);
+    if (new_dev == nullptr) {
+        return false;
+    }
+    dev_ = new_dev;
+    host_bytes_.clear();
+    host_bytes_.shrink_to_fit();
+    return true;
+}
+
+void StateBlob::release() noexcept {
+    if (dev_ != nullptr) {
+        llama_state_device_free(dev_);
+        dev_ = nullptr;
+    }
+    host_bytes_.clear();
+    host_bytes_.shrink_to_fit();
+}
+
+std::shared_ptr<StateBlob> Context::state_seq_save_blob(
+    int32_t seq_id,
+    uint32_t flags,
+    const std::string& storage
+) {
+    if (storage == "vram") {
+        if (llama_get_memory(ctx_) != nullptr) {
+            kv_update(false);
+        }
+        llama_state_device* dev = llama_state_seq_save_device(ctx_, seq_id, flags);
+        if (dev == nullptr) {
+            throw std::runtime_error("Failed to save on-device sequence state blob");
+        }
+        return std::make_shared<StateBlob>(dev, flags);
+    }
+    if (storage == "ram") {
+        auto bytes = state_seq_get_bytes(seq_id, flags);
+        return std::make_shared<StateBlob>(std::move(bytes), flags);
+    }
+    throw std::invalid_argument("Invalid state blob storage '" + storage + "': expected 'ram' or 'vram'");
+}
+
+size_t Context::state_seq_load_blob(
+    int32_t dest_seq_id,
+    const StateBlob& blob,
+    uint32_t flags
+) {
+    if (blob.empty()) {
+        throw std::invalid_argument("StateBlob is empty or already released");
+    }
+    if (blob.raw_device() != nullptr) {
+        const bool ok = llama_state_seq_load_device(ctx_, dest_seq_id, blob.raw_device(), flags);
+        if (!ok) {
+            throw std::runtime_error("Failed to restore on-device sequence state blob");
+        }
+        return blob.size_bytes();
+    }
+    const auto& bytes = blob.raw_host_bytes();
+    return state_seq_set_bytes(dest_seq_id, bytes.data(), bytes.size(), flags);
+}
+
 size_t Context::state_seq_save_file(
     const std::string& filepath,
     int32_t seq_id,

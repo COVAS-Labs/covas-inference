@@ -12,6 +12,7 @@ from typing import Any, Protocol, runtime_checkable
 from covas_inference import _native
 from covas_inference.kv.types import (
     CachePruningConfig,
+    CacheStorage,
     FinalizeResult,
     KvPlan,
     KvSlotState,
@@ -20,6 +21,9 @@ from covas_inference.kv.types import (
     PruneResult,
     SegmentCacheEvent,
     SlotCheckpoint,
+    load_seq_state,
+    save_seq_state,
+    state_size_bytes,
 )
 from covas_inference.prompt.types import CompiledPrompt
 
@@ -84,6 +88,7 @@ class PrefixKvCacheManager:
         ctx: _native.Context,
         pruning: CachePruningConfig | None = None,
         *,
+        storage: CacheStorage = "ram",
         enable_checkpoints: bool = True,
         max_slot_checkpoints: int = 8,
         enable_prefix_snapshots: bool = True,
@@ -91,11 +96,14 @@ class PrefixKvCacheManager:
         wall_clock: Callable[[], float] | None = None,
         monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
+        if storage not in ("ram", "vram"):
+            raise ValueError(f"storage must be 'ram' or 'vram', got {storage!r}")
         if max_slot_checkpoints < 0:
             raise ValueError("max_slot_checkpoints must be >= 0")
 
         self._ctx = ctx
         self._pruning = pruning or CachePruningConfig()
+        self._storage: CacheStorage = storage
         self._enable_checkpoints = enable_checkpoints and max_slot_checkpoints > 0
         self._max_slot_checkpoints = max_slot_checkpoints
         self._enable_prefix_snapshots = enable_prefix_snapshots
@@ -202,7 +210,7 @@ class PrefixKvCacheManager:
 
     def _restore_slot_checkpoint(self, slot: KvSlotState, ckpt: SlotCheckpoint) -> bool:
         try:
-            self._ctx.state_seq_set_bytes(slot.seq_id, ckpt.state_bytes, ckpt.flags)
+            load_seq_state(self._ctx, slot.seq_id, ckpt.state_bytes, flags=ckpt.flags)
         except Exception:
             return False
 
@@ -212,7 +220,13 @@ class PrefixKvCacheManager:
             return False
 
         slot.tokens = slot.tokens[: ckpt.n_tokens]
-        slot.checkpoints = [c for c in slot.checkpoints if c.n_tokens <= ckpt.n_tokens]
+        kept: list[SlotCheckpoint] = []
+        for c in slot.checkpoints:
+            if c.n_tokens <= ckpt.n_tokens:
+                kept.append(c)
+            else:
+                c.release()
+        slot.checkpoints = kept
         self._checkpoints_restored += 1
         return True
 
@@ -223,14 +237,17 @@ class PrefixKvCacheManager:
     ) -> bool:
         self._ctx.kv_seq_rm(slot.seq_id, -1, -1)
         try:
-            self._ctx.state_seq_set_bytes(
+            load_seq_state(
+                self._ctx,
                 slot.seq_id,
                 snap.state_bytes,
-                _native.STATE_SEQ_FLAG_NONE,
+                flags=_native.STATE_SEQ_FLAG_NONE,
             )
         except Exception:
             self._ctx.kv_seq_rm(slot.seq_id, -1, -1)
             slot.tokens.clear()
+            for c in slot.checkpoints:
+                c.release()
             slot.checkpoints.clear()
             return False
 
@@ -266,8 +283,13 @@ class PrefixKvCacheManager:
                     existing.pinned = True
                 return existing
 
-        state_bytes = self._ctx.state_seq_get_bytes(seq_id, _native.STATE_SEQ_FLAG_PARTIAL_ONLY)
-        if not state_bytes:
+        state_bytes = save_seq_state(
+            self._ctx,
+            seq_id,
+            flags=_native.STATE_SEQ_FLAG_PARTIAL_ONLY,
+            storage=self._storage,
+        )
+        if state_size_bytes(state_bytes) == 0:
             return None
 
         ckpt = SlotCheckpoint(
@@ -296,7 +318,8 @@ class PrefixKvCacheManager:
                 (idx for idx, ckpt in enumerate(slot.checkpoints) if not ckpt.pinned),
                 0,
             )
-            slot.checkpoints.pop(drop_idx)
+            dropped = slot.checkpoints.pop(drop_idx)
+            dropped.release()
 
     def capture_prefix_snapshot(
         self,
@@ -330,8 +353,13 @@ class PrefixKvCacheManager:
                 existing.pinned = True
             return existing
 
-        state_bytes = self._ctx.state_seq_get_bytes(seq_id, _native.STATE_SEQ_FLAG_NONE)
-        if not state_bytes:
+        state_bytes = save_seq_state(
+            self._ctx,
+            seq_id,
+            flags=_native.STATE_SEQ_FLAG_NONE,
+            storage=self._storage,
+        )
+        if state_size_bytes(state_bytes) == 0:
             return None
 
         entry = PrefixSnapshotEntry(
@@ -465,9 +493,11 @@ class PrefixKvCacheManager:
             removed = self._snapshots.pop(entry.prefix_hash, None)
             if removed is None:
                 continue
+            rem_bytes = removed.size_bytes
+            removed.release()
             cur_entries -= 1
-            cur_bytes -= removed.size_bytes
-            evicted_bytes += removed.size_bytes
+            cur_bytes -= rem_bytes
+            evicted_bytes += rem_bytes
             evicted_hashes.append(removed.prefix_hash)
 
         if evicted_hashes:
@@ -1246,10 +1276,17 @@ class PrefixKvCacheManager:
                 h for h, entry in self._snapshots.items() if entry.task_hash == task_hash
             ]
             for h in to_delete:
-                self._snapshots.pop(h, None)
+                rem = self._snapshots.pop(h, None)
+                if rem is not None:
+                    rem.release()
             return
         if seq_id is None:
             self._ctx.kv_clear(False)
+            for slot in self._slots.values():
+                for c in slot.checkpoints:
+                    c.release()
+            for snap in self._snapshots.values():
+                snap.release()
             self._slots.clear()
             self._snapshots.clear()
             self._pending_finalize.clear()
@@ -1257,7 +1294,10 @@ class PrefixKvCacheManager:
 
         self._validate_seq_id(seq_id)
         self._ctx.kv_seq_rm(seq_id, -1, -1)
-        self._slots.pop(seq_id, None)
+        rem_slot = self._slots.pop(seq_id, None)
+        if rem_slot is not None:
+            for c in rem_slot.checkpoints:
+                c.release()
         self._pending_finalize.pop(seq_id, None)
 
     def stats(self) -> dict[str, Any]:
@@ -1303,6 +1343,7 @@ class PrefixKvCacheManager:
                 "role": "prefix",
                 "n_tokens": snap.n_tokens,
                 "size_bytes": snap.size_bytes,
+                "storage": snap.storage,
                 "reuse_count": snap.reuse_count,
                 "pinned": snap.pinned,
                 "insert_order": snap.first_inserted_seq,
@@ -1312,8 +1353,17 @@ class PrefixKvCacheManager:
                 key=lambda s: (s.first_inserted_seq, s.first_inserted_mono),
             )
         ]
+        total_ram_bytes = sum(s.ram_bytes for s in self._snapshots.values()) + sum(
+            c.ram_bytes for slot in self._slots.values() for c in slot.checkpoints
+        )
+        total_vram_bytes = sum(s.vram_bytes for s in self._snapshots.values()) + sum(
+            c.vram_bytes for slot in self._slots.values() for c in slot.checkpoints
+        )
         return {
             "mode": "prefix",
+            "storage": self._storage,
+            "ram_bytes": total_ram_bytes,
+            "vram_bytes": total_vram_bytes,
             "n_ctx": self._ctx.n_ctx,
             "n_ctx_seq": self._ctx.n_ctx_seq,
             "n_seq_max": self._ctx.n_seq_max,

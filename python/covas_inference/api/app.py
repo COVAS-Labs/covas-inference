@@ -139,7 +139,7 @@ def _build_engine_from_settings(settings: ServerSettings) -> InferenceEngine:
 
     model_info = model.info()
     wants_rerope = settings.kv_cache_mode in ("rerope", "auto")
-    can_try_rerope = wants_rerope and not model_info.is_recurrent and not model_info.is_hybrid
+    can_try_rerope = wants_rerope and not model_info.is_recurrent
 
     kv_unified = True if can_try_rerope else settings.kv_unified
     n_seq_max = max(settings.n_seq_max, 2) if can_try_rerope else settings.n_seq_max
@@ -162,14 +162,66 @@ def _build_engine_from_settings(settings: ServerSettings) -> InferenceEngine:
 
     from covas_inference.kv import (
         CachePruningConfig,
+        HybridReRopeKvCacheManager,
         PrefixKvCacheManager,
         ReRopeKvCacheManager,
+        probe_kv_memory_profile,
+        recommend_kv_cache_bytes,
     )
     from covas_inference.prompt import DefaultPromptPipeline
 
     pipeline = DefaultPromptPipeline(model, default_chat_template=settings.chat_template)
+    supports_rerope = (
+        ctx.kv_unified
+        and ctx.n_seq_max >= 2
+        and ctx.memory_can_shift()
+        and not model_info.is_recurrent
+        and not model_info.is_hybrid
+    )
+    supports_hybrid_rerope = (
+        ctx.kv_unified
+        and ctx.n_seq_max >= 2
+        and ctx.memory_can_shift()
+        and model_info.is_hybrid
+        and not model_info.is_recurrent
+    )
+    will_use_hybrid = wants_rerope and supports_hybrid_rerope
+
+    resolved_max_bytes = settings.kv_cache_max_bytes
+    kv_profile = None
+    if resolved_max_bytes is None or will_use_hybrid:
+        kv_profile = probe_kv_memory_profile(
+            ctx,
+            type_k=settings.type_k,
+            type_v=settings.type_v,
+            probe_decay=will_use_hybrid,
+        )
+    if resolved_max_bytes is None and kv_profile is not None:
+        sizing = recommend_kv_cache_bytes(
+            ctx,
+            storage=settings.kv_cache_storage,
+            target_ctx_multiplier=settings.kv_cache_target_ctx_multiplier,
+            checkpoints_per_task=max(2, settings.kv_cache_max_slot_checkpoints),
+            profile=kv_profile,
+        )
+        resolved_max_bytes = sizing.recommended_bytes
+        logger.info(
+            "Auto-sized KV cache (%s): %.0f MiB (target=%d tok @ %.2f KiB/tok, "
+            "recr_ckpt=%.2f MiB, attn=%.0f MiB, recr=%.0f MiB%s%s)",
+            sizing.storage,
+            sizing.recommended_bytes / (1024 * 1024),
+            sizing.target_tokens,
+            sizing.profile.attn_bytes_per_token / 1024.0,
+            sizing.profile.recr_checkpoint_bytes / (1024 * 1024),
+            sizing.attn_budget_bytes / (1024 * 1024),
+            sizing.recr_budget_bytes / (1024 * 1024),
+            f", replay_window={kv_profile.replay_window} tok"
+            if kv_profile.replay_window is not None
+            else "",
+            f"; {sizing.cap_reason}" if sizing.capped else "",
+        )
     pruning_cfg = CachePruningConfig(
-        max_bytes=settings.kv_cache_max_bytes,
+        max_bytes=resolved_max_bytes if resolved_max_bytes is not None else 0,
         max_entries=settings.kv_cache_max_entries,
         target_ratio=settings.kv_cache_target_ratio,
         recency_weight=settings.kv_cache_recency_weight,
@@ -179,18 +231,21 @@ def _build_engine_from_settings(settings: ServerSettings) -> InferenceEngine:
         min_age_seconds=settings.kv_cache_min_age_seconds,
         pin_task_root=settings.kv_cache_pin_task_root,
     )
-    supports_rerope = (
-        ctx.kv_unified
-        and ctx.n_seq_max >= 2
-        and ctx.memory_can_shift()
-        and not model_info.is_recurrent
-        and not model_info.is_hybrid
-    )
     if wants_rerope and supports_rerope:
         kv_manager = ReRopeKvCacheManager(
             ctx,
             pruning=pruning_cfg,
             max_tokens_per_chunk=settings.kv_cache_max_tokens_per_chunk,
+            storage=settings.kv_cache_storage,
+        )
+    elif will_use_hybrid:
+        kv_manager = HybridReRopeKvCacheManager(
+            ctx,
+            pruning=pruning_cfg,
+            max_tokens_per_chunk=settings.kv_cache_max_tokens_per_chunk,
+            storage=settings.kv_cache_storage,
+            replay_window=kv_profile.replay_window if kv_profile is not None else None,
+            probe_curve=kv_profile.decay_curve if kv_profile is not None else None,
         )
     else:
         if settings.kv_cache_mode == "rerope":
@@ -208,6 +263,7 @@ def _build_engine_from_settings(settings: ServerSettings) -> InferenceEngine:
         kv_manager = PrefixKvCacheManager(
             ctx,
             pruning=pruning_cfg,
+            storage=settings.kv_cache_storage,
             enable_checkpoints=settings.kv_cache_checkpoints,
             max_slot_checkpoints=settings.kv_cache_max_slot_checkpoints,
             enable_prefix_snapshots=settings.kv_cache_prefix_snapshots,
@@ -353,7 +409,7 @@ def create_app(
 
     app = FastAPI(
         title="covas-inference",
-        version="0.1.0",
+        version="0.2.0",
         description="llama.cpp native inference server with pluggable prompt & KV cache management",
         lifespan=lifespan,
     )

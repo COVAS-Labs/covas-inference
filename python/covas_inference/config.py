@@ -34,12 +34,14 @@ class ServerSettings(BaseSettings):
     type_k: str = "q8_0"
     type_v: str = "q8_0"
     kv_cache_mode: Literal["auto", "rerope", "prefix"] = "rerope"
+    kv_cache_storage: Literal["ram", "vram"] = "ram"
     kv_cache_max_tokens_per_chunk: int = 256
     kv_cache_checkpoints: bool = True
     kv_cache_max_slot_checkpoints: int = 8
     kv_cache_prefix_snapshots: bool = True
 
-    kv_cache_max_bytes: int = 0
+    kv_cache_max_bytes: int | None = None
+    kv_cache_target_ctx_multiplier: float = 1.5
     kv_cache_max_entries: int = 0
     kv_cache_target_ratio: float = 0.95
     kv_cache_recency_weight: float = 1.0

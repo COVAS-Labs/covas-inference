@@ -2,6 +2,7 @@ from enum import IntEnum
 
 STATE_SEQ_FLAG_NONE: int
 STATE_SEQ_FLAG_PARTIAL_ONLY: int
+STATE_SEQ_FLAG_ATTN_ONLY: int
 STATE_SEQ_FLAG_ON_DEVICE: int
 
 class LogLevel(IntEnum):
@@ -399,6 +400,18 @@ class Context:
         data: bytes,
         flags: int = ...,
     ) -> int: ...
+    def state_seq_save_blob(
+        self,
+        seq_id: int,
+        flags: int = ...,
+        storage: str = "ram",
+    ) -> StateBlob: ...
+    def state_seq_load_blob(
+        self,
+        dest_seq_id: int,
+        blob: StateBlob,
+        flags: int = ...,
+    ) -> int: ...
     def state_seq_save_file(
         self,
         filepath: str,
@@ -423,6 +436,29 @@ class Context:
     def model(self) -> Model: ...
     def perf(self) -> PerfStats: ...
     def reset_perf(self) -> None: ...
+
+class StateBlob:
+    @property
+    def storage(self) -> str: ...
+    @property
+    def is_on_device(self) -> bool: ...
+    @property
+    def size_bytes(self) -> int: ...
+    @property
+    def vram_bytes(self) -> int: ...
+    @property
+    def ram_bytes(self) -> int: ...
+    @property
+    def flags(self) -> int: ...
+    @property
+    def empty(self) -> bool: ...
+    def to_ram(self) -> bool: ...
+    def to_vram(
+        self,
+        ctx: Context | None = None,
+        staging_seq_id: int = -1,
+    ) -> bool: ...
+    def release(self) -> None: ...
 
 class ChatSession:
     def __init__(self, model: Model, config: ChatSessionConfig = ...) -> None: ...

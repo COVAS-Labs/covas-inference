@@ -29,6 +29,7 @@ NB_MODULE(_native, m) {
 
     m.attr("STATE_SEQ_FLAG_NONE") = static_cast<uint32_t>(LLAMA_STATE_SEQ_FLAGS_NONE);
     m.attr("STATE_SEQ_FLAG_PARTIAL_ONLY") = static_cast<uint32_t>(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    m.attr("STATE_SEQ_FLAG_ATTN_ONLY") = static_cast<uint32_t>(LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY);
     m.attr("STATE_SEQ_FLAG_ON_DEVICE") = static_cast<uint32_t>(LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
 
     nb::enum_<LogLevel>(m, "LogLevel")
@@ -648,6 +649,22 @@ NB_MODULE(_native, m) {
             nb::arg("flags") = static_cast<uint32_t>(LLAMA_STATE_SEQ_FLAGS_NONE)
         )
         .def(
+            "state_seq_save_blob",
+            &Context::state_seq_save_blob,
+            nb::arg("seq_id"),
+            nb::arg("flags") = static_cast<uint32_t>(LLAMA_STATE_SEQ_FLAGS_NONE),
+            nb::arg("storage") = std::string("ram"),
+            nb::call_guard<nb::gil_scoped_release>()
+        )
+        .def(
+            "state_seq_load_blob",
+            &Context::state_seq_load_blob,
+            nb::arg("dest_seq_id"),
+            nb::arg("blob"),
+            nb::arg("flags") = static_cast<uint32_t>(LLAMA_STATE_SEQ_FLAGS_NONE),
+            nb::call_guard<nb::gil_scoped_release>()
+        )
+        .def(
             "state_seq_save_file",
             &Context::state_seq_save_file,
             nb::arg("filepath"),
@@ -673,6 +690,24 @@ NB_MODULE(_native, m) {
         .def_prop_ro("model", &Context::model)
         .def("perf", &Context::perf)
         .def("reset_perf", &Context::reset_perf);
+
+    nb::class_<StateBlob>(m, "StateBlob")
+        .def_prop_ro("storage", &StateBlob::storage)
+        .def_prop_ro("is_on_device", &StateBlob::is_on_device)
+        .def_prop_ro("size_bytes", &StateBlob::size_bytes)
+        .def_prop_ro("vram_bytes", &StateBlob::vram_bytes)
+        .def_prop_ro("ram_bytes", &StateBlob::ram_bytes)
+        .def_prop_ro("flags", &StateBlob::flags)
+        .def_prop_ro("empty", &StateBlob::empty)
+        .def("to_ram", &StateBlob::to_ram, nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "to_vram",
+            &StateBlob::to_vram,
+            nb::arg("ctx") = nullptr,
+            nb::arg("staging_seq_id") = -1,
+            nb::call_guard<nb::gil_scoped_release>()
+        )
+        .def("release", &StateBlob::release, nb::call_guard<nb::gil_scoped_release>());
 
     nb::class_<ChatSession>(m, "ChatSession")
         .def(

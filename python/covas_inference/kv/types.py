@@ -3,7 +3,82 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from covas_inference import _native
 from covas_inference.prompt.types import PromptSegment
+
+CacheStorage = Literal["ram", "vram"]
+KvStateData = bytes | _native.StateBlob
+
+
+def save_seq_state(
+    ctx: Any,
+    seq_id: int,
+    *,
+    flags: int = 0,
+    storage: CacheStorage = "ram",
+) -> KvStateData:
+    """Capture sequence state into a `StateBlob` backed by RAM or VRAM (with mock fallback)."""
+    if hasattr(ctx, "state_seq_save_blob"):
+        return ctx.state_seq_save_blob(seq_id, flags=flags, storage=storage)
+    return ctx.state_seq_get_bytes(seq_id, flags=flags)
+
+
+def load_seq_state(
+    ctx: Any,
+    dest_seq_id: int,
+    data: KvStateData,
+    *,
+    flags: int = 0,
+) -> int:
+    """Restore sequence state from either a `StateBlob` (RAM/VRAM) or raw `bytes`."""
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return int(ctx.state_seq_set_bytes(dest_seq_id, bytes(data), flags=flags))
+    return int(ctx.state_seq_load_blob(dest_seq_id, data, flags=flags))
+
+
+def state_size_bytes(data: KvStateData) -> int:
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return len(data)
+    return int(data.size_bytes)
+
+
+def state_ram_bytes(data: KvStateData) -> int:
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return len(data)
+    return int(data.ram_bytes)
+
+
+def state_vram_bytes(data: KvStateData) -> int:
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return 0
+    return int(data.vram_bytes)
+
+
+def state_storage(data: KvStateData) -> CacheStorage:
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return "ram"
+    return "vram" if data.is_on_device else "ram"
+
+
+def release_state(data: KvStateData | None) -> None:
+    if data is not None and not isinstance(data, (bytes, bytearray, memoryview)):
+        data.release()
+
+
+def move_state_to_ram(data: KvStateData) -> bool:
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return True
+    return bool(data.to_ram())
+
+
+def move_state_to_vram(
+    data: KvStateData,
+    ctx: Any = None,
+    staging_seq_id: int = -1,
+) -> bool:
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return False
+    return bool(data.to_vram(ctx, staging_seq_id))
 
 
 @dataclass(slots=True)
@@ -61,25 +136,46 @@ class SlotCheckpoint:
     n_tokens: int
     pos_min: int
     pos_max: int
-    state_bytes: bytes
+    state_bytes: KvStateData
     flags: int = 0
     created_at: float = 0.0
     pinned: bool = False
 
     @property
     def size_bytes(self) -> int:
-        return len(self.state_bytes)
+        return state_size_bytes(self.state_bytes)
+
+    @property
+    def ram_bytes(self) -> int:
+        return state_ram_bytes(self.state_bytes)
+
+    @property
+    def vram_bytes(self) -> int:
+        return state_vram_bytes(self.state_bytes)
+
+    @property
+    def storage(self) -> CacheStorage:
+        return state_storage(self.state_bytes)
+
+    def move_to_ram(self) -> bool:
+        return move_state_to_ram(self.state_bytes)
+
+    def move_to_vram(self, ctx: Any = None, staging_seq_id: int = -1) -> bool:
+        return move_state_to_vram(self.state_bytes, ctx, staging_seq_id)
+
+    def release(self) -> None:
+        release_state(self.state_bytes)
 
 
 @dataclass(slots=True)
 class PrefixSnapshotEntry:
-    """Full-state prefix snapshot stored in RAM for cross-task/mode or rollback reuse."""
+    """Full-state prefix snapshot stored in RAM or VRAM for cross-task/mode or rollback reuse."""
 
     prefix_hash: str
     task_hash: str
     label: str
     tokens: list[int]
-    state_bytes: bytes
+    state_bytes: KvStateData
     pos_min: int = 0
     pos_max: int = -1
     reuse_count: int = 0
@@ -99,7 +195,28 @@ class PrefixSnapshotEntry:
 
     @property
     def size_bytes(self) -> int:
-        return len(self.state_bytes)
+        return state_size_bytes(self.state_bytes)
+
+    @property
+    def ram_bytes(self) -> int:
+        return state_ram_bytes(self.state_bytes)
+
+    @property
+    def vram_bytes(self) -> int:
+        return state_vram_bytes(self.state_bytes)
+
+    @property
+    def storage(self) -> CacheStorage:
+        return state_storage(self.state_bytes)
+
+    def move_to_ram(self) -> bool:
+        return move_state_to_ram(self.state_bytes)
+
+    def move_to_vram(self, ctx: Any = None, staging_seq_id: int = -1) -> bool:
+        return move_state_to_vram(self.state_bytes, ctx, staging_seq_id)
+
+    def release(self) -> None:
+        release_state(self.state_bytes)
 
 
 @dataclass(slots=True)
@@ -166,7 +283,7 @@ class PrefillResult:
     cache_misses: int = 0
     aborted: bool = False
     new_segments: list[tuple[PromptSegment, int, int]] = field(default_factory=list)
-    pre_serialized_kv: dict[str, bytes] = field(default_factory=dict)
+    pre_serialized_kv: dict[str, KvStateData] = field(default_factory=dict)
     segments: list[SegmentCacheEvent] = field(default_factory=list)
     cache_restore_ms: float = 0.0
     cache_rerope_ms: float = 0.0
@@ -202,7 +319,7 @@ class CachedMessageEntry:
     msg_hash: str
     role: str
     tokens: list[int]
-    kv_bytes: bytes
+    kv_bytes: KvStateData
     base_pos: int = 0
     reuse_count: int = 0
     first_inserted_at: float = 0.0
@@ -222,11 +339,32 @@ class CachedMessageEntry:
 
     @property
     def size_bytes(self) -> int:
-        return len(self.kv_bytes)
+        return state_size_bytes(self.kv_bytes)
+
+    @property
+    def ram_bytes(self) -> int:
+        return state_ram_bytes(self.kv_bytes)
+
+    @property
+    def vram_bytes(self) -> int:
+        return state_vram_bytes(self.kv_bytes)
+
+    @property
+    def storage(self) -> CacheStorage:
+        return state_storage(self.kv_bytes)
 
     @property
     def created_at(self) -> float:
         return self.first_inserted_at
+
+    def move_to_ram(self) -> bool:
+        return move_state_to_ram(self.kv_bytes)
+
+    def move_to_vram(self, ctx: Any = None, staging_seq_id: int = -1) -> bool:
+        return move_state_to_vram(self.kv_bytes, ctx, staging_seq_id)
+
+    def release(self) -> None:
+        release_state(self.kv_bytes)
 
 
 @dataclass(slots=True)
