@@ -22,7 +22,6 @@ set(_app_platform_sources "")
 if(WIN32)
     list(APPEND _app_platform_sources assets/app.rc)
 elseif(APPLE)
-    enable_language(OBJCXX)
     list(APPEND _app_platform_sources src/macos_icon.mm)
 endif()
 

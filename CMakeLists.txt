@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 project(covas_inference VERSION 0.3.3 LANGUAGES C CXX)
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
