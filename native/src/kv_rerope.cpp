@@ -251,6 +251,13 @@ PrefillResult ReRopeKvCacheManager::prefill(
     if (n_total == 0) {
         return res;
     }
+    const int32_t max_ctx = static_cast<int32_t>(ctx_->n_ctx_seq());
+    if (n_total > max_ctx) {
+        throw std::invalid_argument(
+            "Prompt length (" + std::to_string(n_total) + " tokens) exceeds context size (" +
+            std::to_string(max_ctx) + " tokens). Increase Context Size in Setup."
+        );
+    }
 
     ctx_->kv_clear(false);
 
@@ -259,6 +266,12 @@ PrefillResult ReRopeKvCacheManager::prefill(
         const int32_t rc = decode_chunked(
             tokens, 0, seq_id, true, cancel_flag, dec_ms, on_event, task_tag, 0, n_total
         );
+        if (rc == 1) {
+            throw std::runtime_error(
+                "Context KV cache full while prefilling " + std::to_string(n_total) +
+                " tokens (n_ctx=" + std::to_string(max_ctx) + "). Increase Context Size in Setup."
+            );
+        }
         res.decoded_tokens = rc == 0 ? n_total : 0;
         res.aborted = (rc == 2);
         res.prefill_decode_ms = dec_ms;
@@ -502,6 +515,12 @@ PrefillResult ReRopeKvCacheManager::prefill(
             res.aborted = true;
             res.prefill_total_ms = elapsed_ms(t_start);
             return res;
+        }
+        if (rc == 1) {
+            throw std::runtime_error(
+                "Context KV cache full while prefilling " + std::to_string(n_total) +
+                " tokens (n_ctx=" + std::to_string(max_ctx) + "). Increase Context Size in Setup."
+            );
         }
     } else {
         // All segments hit: re-evaluate last token to populate output logits

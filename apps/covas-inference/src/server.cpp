@@ -436,8 +436,16 @@ int AppServer::start() {
             );
             bump_metrics();
             if (out_str.empty()) {
-                res.status = 500;
-                res.set_content(json{{"error", {{"message", take_c_string(err)}}}}.dump(), "application/json");
+                const std::string err_msg = take_c_string(err);
+                const bool is_ctx_err = err_msg.find("exceeds context size") != std::string::npos ||
+                                        err_msg.find("Context KV cache full") != std::string::npos;
+                res.status = is_ctx_err ? 400 : 500;
+                json err_obj = {{"message", err_msg}};
+                if (is_ctx_err) {
+                    err_obj["type"] = "invalid_request_error";
+                    err_obj["code"] = "context_length_exceeded";
+                }
+                res.set_content(json{{"error", err_obj}}.dump(), "application/json");
                 return;
             }
             const auto out = json::parse(out_str);
