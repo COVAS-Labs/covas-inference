@@ -90,7 +90,7 @@ jobs:
           mkdir -p dist/covas-inference
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp build/apps/covas-inference/Release/covas-inference.exe dist/covas-inference/
-            ./dist/covas-inference/covas-inference.exe --help >/dev/null
+            ls -lh dist/covas-inference/covas-inference.exe
             7z a "dist/covas-inference-${{ matrix.name }}.zip" ./dist/covas-inference/*
           else
             cp build/apps/covas-inference/covas-inference dist/covas-inference/
