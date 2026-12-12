@@ -32,6 +32,7 @@ target_link_libraries(covas_native
         llama-common
 )
 
+target_compile_features(covas_native PUBLIC cxx_std_20)
 target_compile_definitions(covas_native PRIVATE COVAS_BUILDING_SHARED)
 
 set_target_properties(covas_native PROPERTIES

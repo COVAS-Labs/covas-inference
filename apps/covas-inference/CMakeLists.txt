@@ -34,6 +34,7 @@ target_include_directories(covas-inference
 target_link_libraries(covas-inference PRIVATE covas::native)
 
 if(WIN32)
+    target_compile_definitions(covas-inference PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(covas-inference PRIVATE ws2_32)
 endif()
 
