@@ -274,18 +274,29 @@ PrefillResult ReRopeKvCacheManager::prefill(
 
     if (on_event) {
         json segs_json = json::array();
+        int32_t plan_hits = 0;
+        int32_t plan_misses = 0;
         for (size_t i = 0; i < segs.size(); ++i) {
             const int32_t sl = static_cast<int32_t>(segs[i].tokens.size());
+            const bool is_hit = seg_hits[i] != nullptr;
+            if (is_hit) ++plan_hits; else ++plan_misses;
+            const std::string bid = segs[i].content_hash.empty()
+                ? std::string{}
+                : (task_hash + ":" + segs[i].content_hash);
             segs_json.push_back({
                 {"index", static_cast<int32_t>(i)},
+                {"id", bid},
                 {"name", segs[i].name},
                 {"role", segs[i].role},
                 {"msg_hash", segs[i].content_hash},
                 {"start_pos", seg_starts[i]},
                 {"end_pos", seg_starts[i] + sl},
                 {"n_tokens", sl},
-                {"status", seg_hits[i] ? "hit" : (segs[i].cacheable ? "miss" : "uncacheable")},
-                {"rerope_shift", seg_hits[i] ? (seg_starts[i] - seg_hits[i]->base_pos) : 0},
+                {"status", is_hit ? "hit" : (segs[i].cacheable ? "miss" : "uncacheable")},
+                {"shift", is_hit ? (seg_starts[i] - seg_hits[i]->base_pos) : 0},
+                {"rerope_shift", is_hit ? (seg_starts[i] - seg_hits[i]->base_pos) : 0},
+                {"reuse_count", is_hit ? seg_hits[i]->reuse_count : 0},
+                {"pinned", is_hit ? seg_hits[i]->pinned : segs[i].pinned},
             });
         }
         on_event(json{
@@ -295,6 +306,9 @@ PrefillResult ReRopeKvCacheManager::prefill(
             {"prompt_tokens", n_total},
             {"cached_tokens", plan_cached},
             {"remaining_pp", plan_decode},
+            {"hits", plan_hits},
+            {"misses", plan_misses},
+            {"hit_pct", n_total > 0 ? std::round((100.0 * plan_cached / n_total) * 10.0) / 10.0 : 0.0},
             {"segments", segs_json},
         }.dump());
     }
@@ -468,6 +482,14 @@ PrefillResult ReRopeKvCacheManager::prefill(
     }
 
     res.prefill_total_ms = elapsed_ms(t_start);
+    if (on_event) {
+        on_event(json{
+            {"type", "pp_done"},
+            {"task_hash", task_hash},
+            {"decoded_tokens", res.decoded_tokens},
+            {"total_ms", std::round(res.prefill_total_ms * 100.0) / 100.0},
+        }.dump());
+    }
     ++requests_prepared_;
     total_prompt_tokens_ += static_cast<uint64_t>(n_total);
     total_cached_tokens_ += static_cast<uint64_t>(res.cached_tokens);

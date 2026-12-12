@@ -277,6 +277,14 @@ PrefillResult HybridReRopeKvCacheManager::prefill(
         res.aborted = (rc == 2);
         res.prefill_decode_ms = dec_ms;
         res.prefill_total_ms = elapsed_ms(t_start);
+    if (on_event) {
+        on_event(json{
+            {"type", "pp_done"},
+            {"task_hash", task_hash},
+            {"decoded_tokens", res.decoded_tokens},
+            {"total_ms", std::round(res.prefill_total_ms * 100.0) / 100.0},
+        }.dump());
+    }
         return res;
     }
 
@@ -378,13 +386,57 @@ PrefillResult HybridReRopeKvCacheManager::prefill(
     }
 
     int32_t plan_decode = n_total;
+    int32_t plan_cached = 0;
     if (best_ckpt != nullptr) {
         plan_decode = n_total - best_end_pos;
         for (int32_t j = 0; j <= best_info_idx; ++j) {
             if (!infos[j].hit) {
                 plan_decode += infos[j].e_pos - infos[j].s_pos;
+            } else {
+                plan_cached += infos[j].e_pos - infos[j].s_pos;
             }
         }
+    }
+
+    if (on_event) {
+        json segs_json = json::array();
+        int32_t plan_hits = 0;
+        int32_t plan_misses = 0;
+        for (size_t i = 0; i < infos.size(); ++i) {
+            const auto& inf = infos[i];
+            const int32_t sl = inf.e_pos - inf.s_pos;
+            const bool is_hit = (best_ckpt != nullptr && static_cast<int32_t>(i) <= best_info_idx && inf.hit != nullptr);
+            if (is_hit) ++plan_hits; else ++plan_misses;
+            const std::string bid = inf.seg.content_hash.empty()
+                ? std::string{}
+                : (task_hash + ":" + inf.seg.content_hash);
+            segs_json.push_back({
+                {"index", inf.orig_idx},
+                {"id", bid},
+                {"name", inf.seg.name},
+                {"role", inf.seg.role},
+                {"msg_hash", inf.seg.content_hash},
+                {"start_pos", inf.s_pos},
+                {"end_pos", inf.e_pos},
+                {"n_tokens", sl},
+                {"status", is_hit ? "hit" : (inf.seg.cacheable ? "miss" : "uncacheable")},
+                {"shift", is_hit ? (inf.s_pos - inf.hit->base_pos) : 0},
+                {"reuse_count", is_hit ? inf.hit->reuse_count : 0},
+                {"pinned", is_hit ? inf.hit->pinned : inf.seg.pinned},
+            });
+        }
+        on_event(json{
+            {"type", "kv_plan"},
+            {"task_hash", task_hash},
+            {"task_tag", task_tag},
+            {"prompt_tokens", n_total},
+            {"cached_tokens", plan_cached},
+            {"remaining_pp", plan_decode},
+            {"hits", plan_hits},
+            {"misses", plan_misses},
+            {"hit_pct", n_total > 0 ? std::round((100.0 * plan_cached / n_total) * 10.0) / 10.0 : 0.0},
+            {"segments", segs_json},
+        }.dump());
     }
 
     std::vector<std::tuple<std::string, int32_t, std::shared_ptr<StateBlob>, bool>> new_recr_anchors;
@@ -619,6 +671,14 @@ PrefillResult HybridReRopeKvCacheManager::prefill(
     }
 
     res.prefill_total_ms = elapsed_ms(t_start);
+    if (on_event) {
+        on_event(json{
+            {"type", "pp_done"},
+            {"task_hash", task_hash},
+            {"decoded_tokens", res.decoded_tokens},
+            {"total_ms", std::round(res.prefill_total_ms * 100.0) / 100.0},
+        }.dump());
+    }
     ++requests_prepared_;
     total_prompt_tokens_ += static_cast<uint64_t>(n_total);
     total_cached_tokens_ += static_cast<uint64_t>(res.cached_tokens);
@@ -631,7 +691,7 @@ void HybridReRopeKvCacheManager::commit_tokens(int32_t, const std::vector<int32_
 
 FinalizeResult HybridReRopeKvCacheManager::finalize_request(
     const PrefillResult& result,
-    const EventCallback&
+    const EventCallback& on_event
 ) {
     FinalizeResult fin;
     if (result.aborted || result.task_hash.empty() || !result.cache_enabled) {
@@ -649,6 +709,7 @@ FinalizeResult HybridReRopeKvCacheManager::finalize_request(
     const double now_mono = now_mono_s();
     const int32_t scratch_seq = (result.seq_id == 0) ? 1 : 0;
 
+    json stored_items = json::array();
     for (const auto& nr : result.new_segments) {
         const auto& seg = nr.segment;
         if (seg.content_hash.empty() || task.entries.count(seg.content_hash)) {
@@ -667,6 +728,7 @@ FinalizeResult HybridReRopeKvCacheManager::finalize_request(
             ctx_->kv_seq_rm(scratch_seq, -1, -1);
         }
         const uint64_t sz = blob ? blob->size_bytes() : 0;
+        const std::string blob_storage = (blob && blob->is_on_device()) ? "vram" : "ram";
         const bool is_pinned = pruning_.pin_task_root &&
             (seg.pinned || seg.content_hash == result.task_hash);
         ++insert_order_;
@@ -677,6 +739,19 @@ FinalizeResult HybridReRopeKvCacheManager::finalize_request(
         };
         ++fin.stored_entries;
         fin.stored_bytes += sz;
+        stored_items.push_back({
+            {"id", result.task_hash + ":" + seg.content_hash},
+            {"task_hash", result.task_hash},
+            {"msg_hash", seg.content_hash},
+            {"name", seg.name},
+            {"role", seg.role},
+            {"n_tokens", static_cast<int32_t>(seg.tokens.size())},
+            {"size_bytes", sz},
+            {"storage", blob_storage},
+            {"reuse_count", 0},
+            {"pinned", is_pinned},
+            {"insert_order", insert_order_},
+        });
     }
 
     ctx_->kv_clear(false);
@@ -688,6 +763,21 @@ FinalizeResult HybridReRopeKvCacheManager::finalize_request(
     fin.cache_total_entries = static_cast<int32_t>(tot_e);
     fin.cache_total_bytes = tot_b;
     fin.cache_store_ms = elapsed_ms(t0);
+    if (on_event) {
+        on_event(json{
+            {"type", "cache_admit"},
+            {"task_hash", result.task_hash},
+            {"stored_entries", fin.stored_entries},
+            {"stored_bytes", fin.stored_bytes},
+            {"stored_items", stored_items},
+            {"evicted_entries", fin.evicted_entries},
+            {"evicted_bytes", fin.evicted_bytes},
+            {"evicted_ids", pr.evicted_ids},
+            {"cache_total_entries", fin.cache_total_entries},
+            {"cache_total_bytes", fin.cache_total_bytes},
+            {"store_ms", std::round(fin.cache_store_ms * 100.0) / 100.0},
+        }.dump());
+    }
     return fin;
 }
 
@@ -752,6 +842,7 @@ PruneResult HybridReRopeKvCacheManager::prune(
         tit->second.entries.erase(eit);
         ++total_evicted_entries_;
         total_evicted_bytes_ += sz;
+        res.evicted_ids.push_back(c.th + ":" + c.mh);
         --cur_e;
         cur_b = cur_b >= sz ? (cur_b - sz) : 0;
         ++res.evicted_entries;

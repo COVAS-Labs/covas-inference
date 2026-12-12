@@ -164,6 +164,10 @@ bool AppServer::start_engine(const std::string& config_json, std::string& err_ou
     } catch (...) {
         model_id_ = "default";
     }
+    {
+        std::lock_guard<std::mutex> llock(log_mu_);
+        log_history_.clear();
+    }
     bump_metrics();
     return true;
 }
@@ -672,6 +676,8 @@ int AppServer::start() {
 
     svr.Get("/v1/metrics/stream", [this](const httplib::Request&, httplib::Response& res) {
         set_cors(res);
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("X-Accel-Buffering", "no");
         res.set_chunked_content_provider(
             "text/event-stream",
             [this](size_t, httplib::DataSink& sink) {
@@ -689,7 +695,8 @@ int AppServer::start() {
                             "id: " + std::to_string(last_ver) + "\nevent: metrics\ndata: " + snap + "\n\n";
                         return sink.write(frame.data(), frame.size());
                     }
-                    return true;
+                    constexpr char kConn[] = ": connected\n\n";
+                    return sink.write(kConn, sizeof(kConn) - 1);
                 };
                 if (!send_snapshot()) return false;
                 while (running_.load(std::memory_order_relaxed)) {
@@ -699,8 +706,8 @@ int AppServer::start() {
                     );
                     if (!running_) break;
                     if (!changed) {
-                        const char* ka = ": keepalive\n\n";
-                        if (!sink.write(ka, 12)) break;
+                        constexpr char kKa[] = ": keepalive\n\n";
+                        if (!sink.write(kKa, sizeof(kKa) - 1)) break;
                         continue;
                     }
                     last_ver = metrics_ver_;
@@ -715,9 +722,16 @@ int AppServer::start() {
 
     svr.Get("/v1/logs/stream", [this](const httplib::Request&, httplib::Response& res) {
         set_cors(res);
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("X-Accel-Buffering", "no");
         res.set_chunked_content_provider(
             "text/event-stream",
             [this](size_t, httplib::DataSink& sink) {
+                constexpr char kConn[] = ": connected\n\n";
+                if (!sink.write(kConn, sizeof(kConn) - 1)) {
+                    sink.done();
+                    return false;
+                }
                 uint64_t last_seq = 0;
                 while (running_.load(std::memory_order_relaxed)) {
                     std::vector<LogEntry> batch;
@@ -737,8 +751,8 @@ int AppServer::start() {
                         }
                     }
                     if (batch.empty()) {
-                        const char* ka = ": keepalive\n\n";
-                        if (!sink.write(ka, 12)) break;
+                        constexpr char kKa[] = ": keepalive\n\n";
+                        if (!sink.write(kKa, sizeof(kKa) - 1)) break;
                         continue;
                     }
                     for (const auto& e : batch) {
