@@ -1,4 +1,4 @@
-add_library(covas_native SHARED
+add_library(covas_native
     src/backend.cpp
     src/model.cpp
     src/context.cpp
@@ -33,7 +33,11 @@ target_link_libraries(covas_native
 )
 
 target_compile_features(covas_native PUBLIC cxx_std_20)
-target_compile_definitions(covas_native PRIVATE COVAS_BUILDING_SHARED)
+if(BUILD_SHARED_LIBS)
+    target_compile_definitions(covas_native PRIVATE COVAS_BUILDING_SHARED)
+else()
+    target_compile_definitions(covas_native PUBLIC COVAS_STATIC)
+endif()
 
 set_target_properties(covas_native PROPERTIES
     CXX_VISIBILITY_PRESET hidden

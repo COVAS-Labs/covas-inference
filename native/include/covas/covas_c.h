@@ -2,7 +2,9 @@
 
 #include <stdint.h>
 
-#if defined(_WIN32)
+#if defined(COVAS_STATIC)
+#  define COVAS_C_API
+#elif defined(_WIN32)
 #  if defined(COVAS_BUILDING_SHARED)
 #    define COVAS_C_API __declspec(dllexport)
 #  else
