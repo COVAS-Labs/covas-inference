@@ -204,6 +204,13 @@ int AppServer::start() {
     svr.Get("/", serve_ui);
     svr.Get("/ui", serve_ui);
 
+    auto serve_icon = [](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "public, max-age=3600");
+        res.set_content(reinterpret_cast<const char*>(kEmbeddedIconPngBytes), kEmbeddedIconPngSize, "image/png");
+    };
+    svr.Get("/favicon.png", serve_icon);
+    svr.Get("/favicon.ico", serve_icon);
+
     // Hardware & model catalog API for Config UI
     svr.Get("/api/system", [this](const httplib::Request&, httplib::Response& res) {
         set_cors(res);

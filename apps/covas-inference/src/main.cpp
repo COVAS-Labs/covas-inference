@@ -6,11 +6,24 @@
 #include <string>
 #include <thread>
 
+#include "embedded_assets.hpp"
 #include "nlohmann/json.hpp"
 #include "server.hpp"
 
 #ifdef COVAS_APP_HAS_WEBVIEW
+#  include <type_traits>
 #  include "webview/webview.h"
+#  ifdef _WIN32
+#    include <windows.h>
+#    include <dwmapi.h>
+#  elif defined(__linux__)
+#    include <gtk/gtk.h>
+#    include <gdk-pixbuf/gdk-pixbuf.h>
+#  elif defined(__APPLE__)
+namespace covas_app {
+void set_macos_app_icon(const unsigned char* png_bytes, std::size_t png_size);
+}
+#  endif
 #endif
 
 namespace {
@@ -37,6 +50,71 @@ void print_usage() {
         << "  --no-window, --headless   Run server only without opening a GUI window\n"
         << "  --help                    Show this help message\n";
 }
+
+#ifdef COVAS_APP_HAS_WEBVIEW
+template <typename T, typename = void>
+struct has_ok_value : std::false_type {};
+template <typename T>
+struct has_ok_value<T, std::void_t<decltype(std::declval<const T&>().ok()), decltype(std::declval<const T&>().value())>>
+    : std::true_type {};
+
+template <typename T, typename = void>
+struct has_has_value : std::false_type {};
+template <typename T>
+struct has_has_value<T, std::void_t<decltype(std::declval<const T&>().has_value()), decltype(std::declval<const T&>().value())>>
+    : std::true_type {};
+
+template <typename T>
+void* extract_native_window(const T& res) {
+    if constexpr (std::is_pointer_v<T>) {
+        return static_cast<void*>(res);
+    } else if constexpr (has_ok_value<T>::value) {
+        return res.ok() ? res.value() : nullptr;
+    } else if constexpr (has_has_value<T>::value) {
+        return res.has_value() ? res.value() : nullptr;
+    } else {
+        return nullptr;
+    }
+}
+
+void apply_native_window_chrome(void* native_win) {
+#  ifdef _WIN32
+    if (!native_win) return;
+    HWND hwnd = static_cast<HWND>(native_win);
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    if (HICON hBig = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED))) {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hBig));
+    }
+    if (HICON hSmall = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED))) {
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hSmall));
+    }
+    // Enable dark title bar on Windows 10 (build 19041+) and Windows 11
+    BOOL dark = TRUE;
+    constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
+    constexpr DWORD kDwmwaUseImmersiveDarkModeBefore20H1 = 19;
+    if (FAILED(DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark)))) {
+        DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkModeBefore20H1, &dark, sizeof(dark));
+    }
+#  elif defined(__linux__)
+    if (!native_win) return;
+    GdkPixbufLoader* loader = gdk_pixbuf_loader_new();
+    if (loader) {
+        if (gdk_pixbuf_loader_write(loader, covas_app::kEmbeddedIconPngBytes, covas_app::kEmbeddedIconPngSize, nullptr) &&
+            gdk_pixbuf_loader_close(loader, nullptr)) {
+            if (GdkPixbuf* pb = gdk_pixbuf_loader_get_pixbuf(loader)) {
+                gtk_window_set_icon(GTK_WINDOW(native_win), pb);
+            }
+        }
+        g_object_unref(loader);
+    }
+#  elif defined(__APPLE__)
+    (void)native_win;
+    covas_app::set_macos_app_icon(covas_app::kEmbeddedIconPngBytes, covas_app::kEmbeddedIconPngSize);
+#  else
+    (void)native_win;
+#  endif
+}
+#endif
 
 } // namespace
 
@@ -121,6 +199,7 @@ int main(int argc, char** argv) {
         webview::webview w(false, nullptr);
         w.set_title("COVAS Inference");
         w.set_size(1280, 860, WEBVIEW_HINT_NONE);
+        apply_native_window_chrome(extract_native_window(w.window()));
         w.navigate(url);
         w.run();
         server.stop();

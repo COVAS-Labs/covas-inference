@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>COVAS Inference</title>
+<link rel="icon" type="image/png" href="/favicon.png" />
 <style>
   :root {
     --bg: #0b0e14;
@@ -26,18 +27,27 @@
     margin: 0; background: var(--bg); color: var(--text);
     font-family: var(--sans); font-size: 13.5px; line-height: 1.5;
   }
-  header {
+  .topbar {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 11px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
-    gap: 12px; position: sticky; top: 0; z-index: 10;
+    gap: 12px; margin-bottom: 14px; flex-wrap: wrap;
   }
-  .brand { font-weight: 700; font-size: 15px; letter-spacing: 0.01em; display: flex; align-items: center; gap: 10px; }
+  .topbar-left { display: flex; align-items: center; gap: 10px; }
+  .app-icon { width: 28px; height: 28px; border-radius: 6px; display: block; object-fit: contain; }
   .pill {
     font-size: 11px; padding: 3px 9px; border-radius: 999px;
     background: #1f2937; color: var(--muted); font-weight: 600;
   }
   .pill.live { background: rgba(34,197,94,.16); color: var(--green); border: 1px solid rgba(34,197,94,.35); }
-  .tabs { display: flex; gap: 6px; }
+  .tabs {
+    display: inline-flex; gap: 4px; padding: 3px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 9px;
+  }
+  .tabs button {
+    border: 0; background: transparent; color: var(--muted);
+    padding: 5px 13px; border-radius: 6px; font-size: 13px; font-weight: 600;
+  }
+  .tabs button:hover:not(:disabled) { color: var(--text); }
+  .tabs button.active { background: var(--accent); color: #fff; }
   button {
     background: var(--panel2); color: var(--text); border: 1px solid var(--border);
     border-radius: 7px; padding: 7px 13px; cursor: pointer; font-size: 13px; font-weight: 500;
@@ -54,7 +64,7 @@
   button.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 5px 9px; }
   button.ghost:hover:not(:disabled) { color: var(--text); background: var(--panel2); }
   button:disabled { opacity: 0.45; cursor: not-allowed; }
-  main { max-width: 1180px; margin: 0 auto; padding: 18px 20px 32px; }
+  main { max-width: 1180px; margin: 0 auto; padding: 14px 20px 32px; }
   .hidden { display: none !important; }
 
   /* Hardware strip */
@@ -89,9 +99,12 @@
   /* Guided model cards */
   .model-list { display: flex; flex-direction: column; gap: 8px; }
   .model-card {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    display: flex; flex-direction: column; gap: 8px;
     background: var(--panel2); border: 1.5px solid var(--border); border-radius: 9px;
     padding: 11px 13px; cursor: pointer; transition: border-color 0.15s, background 0.15s;
+  }
+  .model-card-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
   }
   .model-card:hover { border-color: #3f557a; }
   .model-card.selected { border-color: var(--accent); background: rgba(59,130,246,.09); }
@@ -100,6 +113,14 @@
   .model-desc { font-size: 12px; color: var(--muted); margin-top: 3px; }
   .model-right { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; flex-shrink: 0; }
   .model-size { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+  .model-dl {
+    padding-top: 8px; border-top: 1px solid rgba(59,130,246,.28);
+  }
+  .model-dl-row {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    font-size: 11.5px; font-family: var(--mono); color: var(--muted);
+  }
+  .model-dl-err { font-size: 11.5px; color: #fca5a5; margin-top: 4px; }
 
   .badge {
     font-size: 10.5px; padding: 2px 7px; border-radius: 999px; font-weight: 600;
@@ -115,14 +136,10 @@
     display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
   }
 
-  /* Download progress box */
-  .dl-box {
-    margin-top: 12px; padding: 11px 13px; border-radius: 9px;
-    background: rgba(59,130,246,.08); border: 1px solid rgba(59,130,246,.45);
-  }
+  /* Inline download progress bar */
   .dl-bar {
-    height: 9px; background: var(--bg); border: 1px solid var(--border);
-    border-radius: 999px; overflow: hidden; margin: 7px 0;
+    height: 7px; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 999px; overflow: hidden; margin-top: 6px;
   }
   .dl-fill { height: 100%; background: var(--accent); transition: width 0.25s; }
 
@@ -373,21 +390,21 @@
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">
-    COVAS Inference
-    <span id="statusPill" class="pill">Offline</span>
-  </div>
-  <div class="tabs">
-    <button id="tabConfig" class="active" onclick="showTab('config')">Setup</button>
-    <button id="tabRuntime" onclick="showTab('runtime')">Live Monitor</button>
-  </div>
-  <div class="row-inline">
-    <button id="btnStopTop" class="danger hidden" onclick="stopServer()">Stop Server</button>
-  </div>
-</header>
-
 <main>
+  <nav class="topbar">
+    <div class="topbar-left">
+      <img src="/favicon.png" class="app-icon" alt="" />
+      <div class="tabs">
+        <button id="tabConfig" class="active" onclick="showTab('config')">Setup</button>
+        <button id="tabRuntime" onclick="showTab('runtime')">Live Monitor</button>
+      </div>
+    </div>
+    <div class="row-inline">
+      <span id="statusPill" class="pill">Offline</span>
+      <button id="btnStopTop" class="danger hidden" onclick="stopServer()">Stop Server</button>
+    </div>
+  </nav>
+
   <!-- Compact hardware & API summary -->
   <div id="hwStrip" class="hw-strip">Detecting your graphics card and memory…</div>
 
@@ -404,18 +421,6 @@
         </div>
 
         <div id="catalogList" class="model-list"></div>
-
-        <div id="dlBox" class="dl-box hidden">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-            <strong id="dlTitle" style="font-size:13px"></strong>
-            <div class="row-inline">
-              <span id="dlStats" style="font-family:var(--mono);font-size:11.5px;color:var(--muted)"></span>
-              <button id="btnCancelDl" class="danger" onclick="cancelDownload()">Cancel</button>
-            </div>
-          </div>
-          <div class="dl-bar"><div id="dlFill" class="dl-fill" style="width:0%"></div></div>
-          <div id="dlErr" style="font-size:12px;color:#fca5a5;margin-top:4px" class="hidden"></div>
-        </div>
 
         <div class="custom-row">
           <div>
@@ -980,31 +985,57 @@ function renderCatalog() {
     return;
   }
 
-  const isDownloading = dlState.status === 'downloading';
+  const dlActive = dlState && dlState.status !== 'idle' && dlState.status !== 'completed';
   el.innerHTML = entries.map(([fname, p]) => {
     const meta = MODEL_PRESENTATION[fname] || { title: fname.replace(/\.gguf$/i, ''), tagline: p.description || '' };
     const loc = localModels.by_filename?.[fname];
     const est = estimateMemory(p);
     const sel = fname === selectedCatalogKey ? ' selected' : '';
     const bigCls = est.fit === 'err' ? ' too-big' : '';
-    const isThisDl = isDownloading && dlState.filename === fname;
+    const isThisDl = dlActive && dlState.filename === fname;
 
     let badges = '';
     if (loc) badges += '<span class="badge ok">Ready</span>';
-    else if (isThisDl) badges += `<span class="badge best">Downloading ${dlState.pct.toFixed(0)}%</span>`;
 
     if (est.fit === 'err') badges += '<span class="badge err">Needs more VRAM</span>';
     else if (est.fit === 'warn') badges += '<span class="badge warn">Tight fit</span>';
 
+    let dlHtml = '';
+    if (isThisDl) {
+      const pct = Math.min(100, Math.max(0, dlState.pct || 0));
+      const speedStr = dlState.speed_bps > 0 ? ` · ${(dlState.speed_bps / MiB).toFixed(1)} MB/s` : '';
+      const totStr = dlState.total_bytes > 0 ? ` / ${fmtBytes(dlState.total_bytes)}` : '';
+      const verb = dlState.status === 'downloading' ? 'Downloading' : (dlState.status === 'cancelled' ? 'Paused' : 'Failed');
+      const cancelBtn = dlState.status === 'downloading'
+        ? `<button class="danger" style="padding:2px 8px;font-size:11px" onclick="event.stopPropagation();cancelDownload()">Cancel</button>`
+        : '';
+      const errHtml = (dlState.status === 'error' && dlState.error)
+        ? `<div class="model-dl-err">${escapeHtml(dlState.error)}</div>`
+        : '';
+      dlHtml = `
+        <div class="model-dl">
+          <div class="model-dl-row">
+            <span>${verb} · ${fmtBytes(dlState.downloaded_bytes)}${totStr} (${pct.toFixed(0)}%)${speedStr}</span>
+            ${cancelBtn}
+          </div>
+          <div class="dl-bar"><div class="dl-fill" style="width:${pct.toFixed(1)}%"></div></div>
+          ${errHtml}
+        </div>
+      `;
+    }
+
     return `
       <div class="model-card${sel}${bigCls}" onclick="selectCatalogModel('${escapeHtml(fname)}')">
-        <div>
-          <div class="model-name">${escapeHtml(meta.title)} ${badges}</div>
-          <div class="model-desc">${escapeHtml(meta.tagline)}</div>
+        <div class="model-card-top">
+          <div>
+            <div class="model-name">${escapeHtml(meta.title)} ${badges}</div>
+            <div class="model-desc">${escapeHtml(meta.tagline)}</div>
+          </div>
+          <div class="model-right">
+            <span class="model-size">${fmtGB(p.weights_bytes)}</span>
+          </div>
         </div>
-        <div class="model-right">
-          <span class="model-size">${fmtGB(p.weights_bytes)}</span>
-        </div>
+        ${dlHtml}
       </div>
     `;
   }).join('');
@@ -1200,27 +1231,8 @@ async function pollDownloadOnce() {
 }
 
 function renderDownloadState() {
-  const box = document.getElementById('dlBox');
-  if (!dlState || dlState.status === 'idle' || dlState.status === 'completed') {
-    box.classList.add('hidden');
-    return;
-  }
-  box.classList.remove('hidden');
-  const title = MODEL_PRESENTATION[dlState.filename]?.title || dlState.filename;
-  const verb = dlState.status === 'downloading' ? 'Downloading' : (dlState.status === 'cancelled' ? 'Download paused' : 'Download failed');
-  document.getElementById('dlTitle').textContent = `${verb}: ${title}`;
-  const speedStr = dlState.speed_bps > 0 ? ` · ${(dlState.speed_bps / MiB).toFixed(1)} MB/s` : '';
-  const totStr = dlState.total_bytes > 0 ? ` / ${fmtBytes(dlState.total_bytes)}` : '';
-  document.getElementById('dlStats').textContent = `${fmtBytes(dlState.downloaded_bytes)}${totStr} (${(dlState.pct || 0).toFixed(0)}%)${speedStr}`;
-  document.getElementById('dlFill').style.width = `${Math.min(100, Math.max(0, dlState.pct || 0)).toFixed(1)}%`;
-  document.getElementById('btnCancelDl').classList.toggle('hidden', dlState.status !== 'downloading');
-  const errEl = document.getElementById('dlErr');
-  if (dlState.error && dlState.status === 'error') {
-    errEl.textContent = dlState.error;
-    errEl.classList.remove('hidden');
-  } else {
-    errEl.classList.add('hidden');
-  }
+  renderCatalog();
+  updatePrimaryActionButton();
 }
 
 async function openFileBrowser() {
