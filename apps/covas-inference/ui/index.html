@@ -997,7 +997,7 @@ function renderCatalog() {
     let badges = '';
     if (loc) badges += '<span class="badge ok">Ready</span>';
 
-    if (est.fit === 'err') badges += '<span class="badge err">Needs more VRAM</span>';
+    if (est.fit === 'err') badges += `<span class="badge err">${(est.cpuMode || est.unified) ? 'Needs more RAM' : 'Needs more VRAM'}</span>`;
     else if (est.fit === 'warn') badges += '<span class="badge warn">Tight fit</span>';
 
     let dlHtml = '';
@@ -1761,18 +1761,20 @@ function renderCacheGrid() {
       node = document.createElement('div');
       node.dataset.blockId = b.id;
       node.addEventListener('mouseenter', (ev) => {
-        showTooltip(ev, `${b.pinned ? '📌 ' : ''}${b.name || b.role || 'block'}`, [
-          ['Insert Order', `#${b.insert_order ?? 0}`],
-          ['Role', b.role || '—'],
-          ['Tokens', b.n_tokens ?? 0],
-          ['Size', fmtBytes(b.size_bytes)],
-          ['Reuse Count', b.reuse_count ?? 0],
-          ['Pinned', b.pinned ? 'yes' : 'no'],
+        const d = node._blockData || b;
+        showTooltip(ev, `${d.pinned ? '📌 ' : ''}${d.name || d.role || 'block'}`, [
+          ['Insert Order', `#${d.insert_order ?? 0}`],
+          ['Role', d.role || '—'],
+          ['Tokens', d.n_tokens ?? 0],
+          ['Size', fmtBytes(d.size_bytes)],
+          ['Reuse Count', d.reuse_count ?? 0],
+          ['Pinned', d.pinned ? 'yes' : 'no'],
         ]);
       });
       node.addEventListener('mousemove', moveTooltip);
       node.addEventListener('mouseleave', hideTooltip);
     }
+    node._blockData = b;
     const cls = ['cblk'];
     if (b.pinned) cls.push('pinned');
     if (rtEvictingIds.has(b.id)) cls.push('evicting');
