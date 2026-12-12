@@ -848,7 +848,6 @@ PruneResult HybridReRopeKvCacheManager::prune(
         ++res.evicted_entries;
         res.evicted_bytes += sz;
         res.evicted_hashes.push_back(c.mh);
-        res.evicted_ids.push_back(c.th + ":" + c.mh);
     }
     if (res.evicted_entries > 0) {
         ++prune_count_;
@@ -903,11 +902,38 @@ std::string HybridReRopeKvCacheManager::stats_json() const {
     uint64_t vram_b = 0;
     uint64_t recr_cnt = 0;
     uint64_t recr_b = 0;
-    for (const auto& [_, t] : tasks_) {
-        for (const auto& [__, e] : t.entries) {
+    std::vector<std::pair<int64_t, json>> blocks_raw;
+    for (const auto& [th, t] : tasks_) {
+        const std::string tag = th.substr(0, std::min<size_t>(12, th.size()));
+        for (const auto& [_, e] : t.entries) {
+            const uint64_t sz = e.blob ? e.blob->size_bytes() : 0;
             ram_b += e.blob ? e.blob->ram_bytes() : 0;
             vram_b += e.blob ? e.blob->vram_bytes() : 0;
+            blocks_raw.push_back({
+                e.insert_order,
+                json{
+                    {"id", th + ":" + e.msg_hash},
+                    {"task_hash", th},
+                    {"task_tag", tag},
+                    {"msg_hash", e.msg_hash},
+                    {"name", e.name},
+                    {"role", e.role},
+                    {"n_tokens", static_cast<int32_t>(e.tokens.size())},
+                    {"size_bytes", sz},
+                    {"storage", e.blob ? e.blob->storage() : "ram"},
+                    {"reuse_count", e.reuse_count},
+                    {"pinned", e.pinned},
+                    {"insert_order", e.insert_order},
+                },
+            });
         }
+    }
+    std::sort(blocks_raw.begin(), blocks_raw.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+    json blocks = json::array();
+    for (auto& [_, b] : blocks_raw) {
+        blocks.push_back(std::move(b));
     }
     for (const auto& [_, ckpts] : recr_ckpts_) {
         recr_cnt += ckpts.size();
@@ -949,6 +975,7 @@ std::string HybridReRopeKvCacheManager::stats_json() const {
         {"total_prompt_tokens", total_prompt_tokens_},
         {"total_cached_tokens", total_cached_tokens_},
         {"cache_hit_ratio", hit_ratio},
+        {"blocks", std::move(blocks)},
     }.dump();
 }
 
