@@ -32,6 +32,8 @@ struct EngineConfig {
     uint32_t n_ctx = 4096;
     uint32_t n_batch = 2048;
     uint32_t n_ubatch = 512;
+    uint32_t gpu_yield_ms = 0;
+    std::string vk_queue_priority; // "" / "default" | "low" (sets GGML_VK_QUEUE_PRIORITY before Vulkan init)
     uint32_t n_seq_max = 4;
     int32_t n_threads = 0;
     int32_t n_threads_batch = 0;

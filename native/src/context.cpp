@@ -1,11 +1,13 @@
 #include "covas/context.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -36,7 +38,8 @@ Context::Context(std::shared_ptr<Model> model, const ContextConfig& config)
     : model_(std::move(model)),
       abort_flag_(std::make_unique<std::atomic<bool>>(false)),
       kv_unified_(config.kv_unified),
-      swa_full_(config.swa_full) {
+      swa_full_(config.swa_full),
+      gpu_yield_ms_(config.gpu_yield_ms) {
     if (!model_) {
         throw std::invalid_argument("Context requires a non-null Model");
     }
@@ -155,6 +158,9 @@ int32_t Context::process_entries(enum llama_process_type type, const std::vector
     if (rc < 0) {
         throw std::runtime_error("llama_process failed with error code " + std::to_string(rc));
     }
+    if (gpu_yield_ms_ > 0 && rc == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(gpu_yield_ms_));
+    }
     return rc;
 }
 
@@ -175,7 +181,10 @@ int32_t Context::decode_tokens(
         throw std::invalid_argument("seq_id out of range: " + std::to_string(seq_id));
     }
 
-    const size_t max_batch = std::max<size_t>(1, llama_n_batch(ctx_));
+    const size_t max_batch = std::max<size_t>(
+        1,
+        gpu_yield_ms_ > 0 ? llama_n_ubatch(ctx_) : llama_n_batch(ctx_)
+    );
     const size_t total = tokens.size();
 
     for (size_t offset = 0; offset < total; offset += max_batch) {
@@ -207,6 +216,9 @@ int32_t Context::decode_tokens(
         }
         if (rc != 0) {
             return rc; // 1 = KV slot full, 2 = aborted
+        }
+        if (gpu_yield_ms_ > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(gpu_yield_ms_));
         }
     }
 

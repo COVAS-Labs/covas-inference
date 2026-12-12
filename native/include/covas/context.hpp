@@ -160,6 +160,7 @@ private:
     std::unique_ptr<std::atomic<bool>> abort_flag_;
     bool kv_unified_ = false;
     bool swa_full_ = true;
+    uint32_t gpu_yield_ms_ = 0;
 };
 
 } // namespace covas

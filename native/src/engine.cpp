@@ -180,6 +180,20 @@ NativeEngine::NativeEngine(const EngineConfig& config) : config_(config) {
         config_.kv_cache_storage = "ram";
     }
 
+    if (!config_.vk_queue_priority.empty() && config_.vk_queue_priority != "default") {
+#ifdef _WIN32
+        _putenv_s("GGML_VK_QUEUE_PRIORITY", config_.vk_queue_priority.c_str());
+#else
+        setenv("GGML_VK_QUEUE_PRIORITY", config_.vk_queue_priority.c_str(), 1);
+#endif
+    } else {
+#ifdef _WIN32
+        _putenv_s("GGML_VK_QUEUE_PRIORITY", "");
+#else
+        unsetenv("GGML_VK_QUEUE_PRIORITY");
+#endif
+    }
+
     ModelConfig mcfg;
     mcfg.model_path = config_.model_path;
     mcfg.n_gpu_layers = config_.n_gpu_layers;
@@ -195,8 +209,9 @@ NativeEngine::NativeEngine(const EngineConfig& config) : config_(config) {
 
     ContextConfig ccfg;
     ccfg.n_ctx = config_.n_ctx;
-    ccfg.n_batch = config_.n_batch;
+    ccfg.n_batch = std::max(config_.n_batch, config_.n_ubatch);
     ccfg.n_ubatch = config_.n_ubatch;
+    ccfg.gpu_yield_ms = config_.gpu_yield_ms;
     ccfg.n_seq_max = can_try_rerope ? std::max<uint32_t>(config_.n_seq_max, 2u) : config_.n_seq_max;
     ccfg.n_threads = config_.n_threads;
     ccfg.n_threads_batch = config_.n_threads_batch;
@@ -272,6 +287,10 @@ std::shared_ptr<NativeEngine> NativeEngine::from_json(const std::string& config_
     if (j.contains("n_ctx")) cfg.n_ctx = j["n_ctx"];
     if (j.contains("n_batch")) cfg.n_batch = j["n_batch"];
     if (j.contains("n_ubatch")) cfg.n_ubatch = j["n_ubatch"];
+    if (j.contains("gpu_yield_ms")) cfg.gpu_yield_ms = j["gpu_yield_ms"];
+    if (j.contains("vk_queue_priority") && j["vk_queue_priority"].is_string()) {
+        cfg.vk_queue_priority = j["vk_queue_priority"].get<std::string>();
+    }
     if (j.contains("n_seq_max")) cfg.n_seq_max = j["n_seq_max"];
     if (j.contains("n_threads")) cfg.n_threads = j["n_threads"];
     if (j.contains("n_threads_batch")) cfg.n_threads_batch = j["n_threads_batch"];

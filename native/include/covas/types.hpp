@@ -85,6 +85,7 @@ struct ContextConfig {
     uint32_t n_ctx = 4096;
     uint32_t n_batch = 2048;
     uint32_t n_ubatch = 512;
+    uint32_t gpu_yield_ms = 0;   // optional sleep (ms) between GPU micro-batches/tokens to leave headroom for games
     uint32_t n_seq_max = 4;
     int32_t n_threads = 0;       // 0 = auto
     int32_t n_threads_batch = 0; // 0 = auto

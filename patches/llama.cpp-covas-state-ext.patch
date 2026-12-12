@@ -1,3 +1,63 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index f0b5442..df9864f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4917,6 +4917,8 @@ vk_device ggml_vk_get_device(size_t idx) {
+         bool shader_float8_extension = false;
+         bool workgroup_memory_explicit_layout_support = false;
+         bool shader_clock_support = false;
++        bool global_priority_khr = false;
++        bool global_priority_ext = false;
+ 
+         for (const auto& properties : ext_props) {
+             if (strcmp("VK_KHR_maintenance4", properties.extensionName) == 0) {
+@@ -4997,6 +4999,14 @@ vk_device ggml_vk_get_device(size_t idx) {
+ #endif
+             } else if (strcmp(VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME, properties.extensionName) == 0) {
+                 internally_sync_support = true;
++#if defined(VK_KHR_global_priority)
++            } else if (strcmp(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME, properties.extensionName) == 0) {
++                global_priority_khr = true;
++#endif
++#if defined(VK_EXT_global_priority)
++            } else if (strcmp(VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME, properties.extensionName) == 0) {
++                global_priority_ext = true;
++#endif
+             } else if (strcmp("VK_EXT_device_fault", properties.extensionName) == 0) {
+                 device->device_fault = true;
+             }
+@@ -5416,6 +5426,31 @@ vk_device ggml_vk_get_device(size_t idx) {
+             device_queue_create_infos.push_back({queue_flags, compute_queue_family_index, 1, priorities});
+         }
+ 
++#if defined(VK_KHR_global_priority)
++        vk::DeviceQueueGlobalPriorityCreateInfoKHR queue_global_priority {};
++        if (const char * qprio_env = getenv("GGML_VK_QUEUE_PRIORITY")) {
++            bool set_prio = false;
++            if (strcmp(qprio_env, "low") == 0) {
++                queue_global_priority.globalPriority = vk::QueueGlobalPriorityKHR::eLow;
++                set_prio = true;
++            } else if (strcmp(qprio_env, "medium") == 0) {
++                queue_global_priority.globalPriority = vk::QueueGlobalPriorityKHR::eMedium;
++                set_prio = true;
++            } else if (strcmp(qprio_env, "high") == 0) {
++                queue_global_priority.globalPriority = vk::QueueGlobalPriorityKHR::eHigh;
++                set_prio = true;
++            }
++            if (set_prio && (global_priority_khr || global_priority_ext)) {
++                device_extensions.push_back(global_priority_khr
++                    ? VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME
++                    : VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
++                for (auto & qci : device_queue_create_infos) {
++                    qci.pNext = &queue_global_priority;
++                }
++            }
++        }
++#endif
++
+         device->pipeline_executable_properties_support = pipeline_executable_properties_support;
+ 
+         device->fp16 = device->fp16 && vk12_features.shaderFloat16;
 diff --git a/include/llama.h b/include/llama.h
 index 9cc17a8..249d8c3 100644
 --- a/include/llama.h

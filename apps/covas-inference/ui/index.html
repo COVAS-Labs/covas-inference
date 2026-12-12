@@ -539,6 +539,34 @@
                 <option value="prefix">Prefix Only</option>
               </select>
             </div>
+            <div class="field">
+              <label>Micro-Batch Size (n_ubatch)</label>
+              <input id="inpUbatch" type="number" min="32" max="2048" step="32" value="512" oninput="syncPresetChips()" />
+              <div class="preset-row" id="ubatchChips">
+                <button type="button" class="chip" data-val="64" onclick="setUbatch(64)">64</button>
+                <button type="button" class="chip" data-val="128" onclick="setUbatch(128)">128</button>
+                <button type="button" class="chip" data-val="256" onclick="setUbatch(256)">256</button>
+                <button type="button" class="chip on" data-val="512" onclick="setUbatch(512)">512</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>GPU Micro-Yield (ms / batch)</label>
+              <input id="inpGpuYieldMs" type="number" min="0" max="50" step="1" value="0" oninput="syncPresetChips()" />
+              <div class="preset-row" id="yieldChips">
+                <button type="button" class="chip on" data-val="0" onclick="setGpuYield(0)">off</button>
+                <button type="button" class="chip" data-val="1" onclick="setGpuYield(1)">1ms</button>
+                <button type="button" class="chip" data-val="2" onclick="setGpuYield(2)">2ms</button>
+                <button type="button" class="chip" data-val="4" onclick="setGpuYield(4)">4ms</button>
+                <button type="button" class="chip" data-val="8" onclick="setGpuYield(8)">8ms</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>Vulkan Queue Priority</label>
+              <select id="selVkPriority">
+                <option value="default" selected>Default</option>
+                <option value="low">Low (Game-friendly)</option>
+              </select>
+            </div>
           </div>
         </details>
       </div>
@@ -775,6 +803,16 @@ function setCache(v) {
   recalcEstimates();
 }
 
+function setUbatch(v) {
+  document.getElementById('inpUbatch').value = String(v);
+  syncPresetChips();
+}
+
+function setGpuYield(v) {
+  document.getElementById('inpGpuYieldMs').value = String(v);
+  syncPresetChips();
+}
+
 function syncPresetChips() {
   const ctxVal = (document.getElementById('selCtx')?.value || '').trim();
   document.querySelectorAll('#ctxChips .chip').forEach(b => {
@@ -783,6 +821,14 @@ function syncPresetChips() {
   const cacheVal = (document.getElementById('inpCacheMb')?.value || '').trim().toLowerCase() || 'auto';
   document.querySelectorAll('#cacheChips .chip').forEach(b => {
     b.classList.toggle('on', b.dataset.val === cacheVal);
+  });
+  const ubatchVal = (document.getElementById('inpUbatch')?.value || '').trim();
+  document.querySelectorAll('#ubatchChips .chip').forEach(b => {
+    b.classList.toggle('on', b.dataset.val === ubatchVal);
+  });
+  const yieldVal = (document.getElementById('inpGpuYieldMs')?.value || '').trim();
+  document.querySelectorAll('#yieldChips .chip').forEach(b => {
+    b.classList.toggle('on', b.dataset.val === yieldVal);
   });
 }
 
@@ -1351,10 +1397,16 @@ async function startServer() {
   const mb = parseCacheBudgetMb();
   const effort = document.getElementById('selReasoningEffort').value;
   const isCpu = selectedDeviceName === 'cpu';
+  const ubatch = Math.max(32, parseInt(document.getElementById('inpUbatch')?.value || '512', 10) || 512);
+  const gpuYieldMs = Math.max(0, parseInt(document.getElementById('inpGpuYieldMs')?.value || '0', 10) || 0);
+  const vkPriority = document.getElementById('selVkPriority')?.value || 'default';
   const cfg = {
     model_path: path,
     device: selectedDeviceName || '',
     n_ctx: parseInt(document.getElementById('selCtx').value, 10),
+    n_ubatch: ubatch,
+    gpu_yield_ms: gpuYieldMs,
+    vk_queue_priority: vkPriority,
     kv_cache_mode: document.getElementById('selMode').value,
     kv_cache_storage: isCpu ? 'ram' : document.getElementById('selStorage').value,
     n_gpu_layers: isCpu ? 0 : parseInt(document.getElementById('inpGpuLayers').value, 10),
