@@ -236,8 +236,23 @@ private:
     std::string storage_ = "ram";
     int32_t n_swa_ = 0;
 
+    struct GhostEntry {
+        int32_t reuse_count = 0;
+        double first_inserted_at = 0.0;
+        double last_used_at = 0.0;
+        double first_inserted_mono = 0.0;
+        double last_used_mono = 0.0;
+        int64_t first_inserted_seq = 0;
+        int64_t last_used_seq = 0;
+        int32_t eviction_count = 0;
+    };
+    static constexpr size_t kMaxGhostEntries = 4096;
+
+    void record_ghost(const std::string& task_hash, const Entry& e);
+    void trim_ghosts();
+
     std::unordered_map<std::string, TaskCache> tasks_;
-    std::unordered_map<std::string, int32_t> ghost_freq_;
+    std::unordered_map<std::string, GhostEntry> ghosts_;
     uint64_t requests_prepared_ = 0;
     uint64_t total_prompt_tokens_ = 0;
     uint64_t total_cached_tokens_ = 0;
@@ -368,8 +383,24 @@ private:
     double decay_threshold_ = 0.20;
     int32_t max_recr_checkpoints_per_task_ = 8;
 
+    struct GhostEntry {
+        int32_t reuse_count = 0;
+        double first_inserted_at = 0.0;
+        double last_used_at = 0.0;
+        double first_inserted_mono = 0.0;
+        double last_used_mono = 0.0;
+        int64_t first_inserted_seq = 0;
+        int64_t last_used_seq = 0;
+        int32_t eviction_count = 0;
+    };
+    static constexpr size_t kMaxGhostEntries = 4096;
+
+    void record_ghost(const std::string& task_hash, const Entry& e);
+    void trim_ghosts();
+
     std::unordered_map<std::string, TaskCache> tasks_;
     std::unordered_map<std::string, std::unordered_map<std::string, RecrCheckpoint>> recr_ckpts_;
+    std::unordered_map<std::string, GhostEntry> ghosts_;
     uint64_t requests_prepared_ = 0;
     uint64_t total_prompt_tokens_ = 0;
     uint64_t total_cached_tokens_ = 0;

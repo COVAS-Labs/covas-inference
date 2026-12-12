@@ -122,6 +122,38 @@ std::pair<uint64_t, uint64_t> HybridReRopeKvCacheManager::total_usage() const {
     return {entries, bytes};
 }
 
+void HybridReRopeKvCacheManager::record_ghost(const std::string& task_hash, const Entry& e) {
+    if (e.msg_hash.empty()) return;
+    const std::string key = task_hash + ":" + e.msg_hash;
+    auto& g = ghosts_[key];
+    g.reuse_count = std::max(g.reuse_count, e.reuse_count);
+    if (g.first_inserted_at <= 0.0 || (e.first_inserted_at > 0.0 && e.first_inserted_at < g.first_inserted_at)) {
+        g.first_inserted_at = e.first_inserted_at;
+    }
+    if (g.first_inserted_mono <= 0.0 || (e.first_inserted_mono > 0.0 && e.first_inserted_mono < g.first_inserted_mono)) {
+        g.first_inserted_mono = e.first_inserted_mono;
+    }
+    g.last_used_at = std::max(g.last_used_at, e.last_used_at);
+    g.last_used_seq = std::max(g.last_used_seq, e.last_used_seq);
+    ++g.eviction_count;
+    trim_ghosts();
+}
+
+void HybridReRopeKvCacheManager::trim_ghosts() {
+    if (ghosts_.size() <= kMaxGhostEntries) return;
+    std::vector<std::pair<int64_t, std::string>> order;
+    order.reserve(ghosts_.size());
+    for (const auto& [k, g] : ghosts_) {
+        order.emplace_back(g.last_used_seq, k);
+    }
+    const size_t to_drop = ghosts_.size() - kMaxGhostEntries;
+    std::nth_element(order.begin(), order.begin() + to_drop, order.end(),
+        [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (size_t i = 0; i < to_drop; ++i) {
+        ghosts_.erase(order[i].second);
+    }
+}
+
 void HybridReRopeKvCacheManager::store_recr_checkpoint(
     const std::string& task_hash,
     const std::string& anchor_hash,
@@ -800,9 +832,19 @@ FinalizeResult HybridReRopeKvCacheManager::finalize_request(
             }
         }
         ++insert_order_;
+        int32_t restored_reuse = 0;
+        double first_at = now_wall;
+        double first_mono = now_mono;
+        const std::string gkey = result.task_hash + ":" + pa.hash;
+        if (auto git = ghosts_.find(gkey); git != ghosts_.end()) {
+            restored_reuse = git->second.reuse_count + 1;
+            if (git->second.first_inserted_at > 0.0) first_at = git->second.first_inserted_at;
+            if (git->second.first_inserted_mono > 0.0) first_mono = git->second.first_inserted_mono;
+            ghosts_.erase(git);
+        }
         task_ref.entries[pa.hash] = Entry{
             pa.hash, pa.name, pa.role, std::move(pa.tokens), std::move(pa.blob),
-            pa.start_pos, 0, now_wall, now_wall, now_mono, access_seq_, task_ref.request_count,
+            pa.start_pos, restored_reuse, first_at, now_wall, first_mono, access_seq_, task_ref.request_count,
             pa.is_pinned, insert_order_
         };
         ++after_e;
@@ -819,7 +861,7 @@ FinalizeResult HybridReRopeKvCacheManager::finalize_request(
             {"n_tokens", static_cast<int32_t>(task_ref.entries[pa.hash].tokens.size())},
             {"size_bytes", pa.sz},
             {"storage", pa.blob_storage},
-            {"reuse_count", 0},
+            {"reuse_count", restored_reuse},
             {"pinned", pa.is_pinned},
             {"insert_order", insert_order_},
         });
@@ -976,6 +1018,7 @@ PruneResult HybridReRopeKvCacheManager::prune(
             continue;
         }
         const uint64_t sz = eit->second.blob ? eit->second.blob->size_bytes() : 0;
+        record_ghost(c.th, eit->second);
         if (eit->second.blob) {
             eit->second.blob->release();
         }
@@ -1024,6 +1067,11 @@ void HybridReRopeKvCacheManager::clear(
             }
             recr_ckpts_.erase(it);
         }
+        const std::string prefix = task_hash + ":";
+        for (auto git = ghosts_.begin(); git != ghosts_.end(); ) {
+            if (git->first.rfind(prefix, 0) == 0) git = ghosts_.erase(git);
+            else ++git;
+        }
         return;
     }
     if (seq_id.has_value()) {
@@ -1043,6 +1091,7 @@ void HybridReRopeKvCacheManager::clear(
     }
     tasks_.clear();
     recr_ckpts_.clear();
+    ghosts_.clear();
 }
 
 std::string HybridReRopeKvCacheManager::stats_json() const {
@@ -1120,6 +1169,7 @@ std::string HybridReRopeKvCacheManager::stats_json() const {
         {"max_bytes", pruning_.max_bytes},
         {"total_evicted_entries", total_evicted_entries_},
         {"total_evicted_bytes", total_evicted_bytes_},
+        {"ghost_entries", ghosts_.size()},
         {"requests_prepared", requests_prepared_},
         {"total_prompt_tokens", total_prompt_tokens_},
         {"total_cached_tokens", total_cached_tokens_},
