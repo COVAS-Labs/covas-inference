@@ -27,7 +27,7 @@ jobs:
             cmake_args: "-DGGML_VULKAN=ON -DCOVAS_APP_WEBVIEW=ON"
             ext: zip
           - name: macos-arm64-metal
-            os: macos-14
+            os: macos-15
             cmake_args: "-DGGML_METAL=ON -DCOVAS_APP_WEBVIEW=ON"
             ext: tar.gz
 
