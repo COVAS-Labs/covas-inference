@@ -438,7 +438,7 @@
         <div id="verdictBox" class="verdict">Checking hardware compatibility…</div>
 
         <div class="meter-lbl">
-          <span>Graphics Card Memory (VRAM)</span>
+          <span id="vramTitle">Graphics Card Memory (VRAM)</span>
           <strong id="vramLabel">—</strong>
         </div>
         <div class="bar-wrap">
@@ -449,15 +449,17 @@
         </div>
         <div id="vramLegend" class="bar-legend"></div>
 
-        <div class="meter-lbl">
-          <span>System Memory (RAM)</span>
-          <strong id="ramLabel">—</strong>
+        <div id="ramMeterSection">
+          <div class="meter-lbl">
+            <span>System Memory (RAM)</span>
+            <strong id="ramLabel">—</strong>
+          </div>
+          <div class="bar-wrap">
+            <div id="ramModelFill" class="bar-fill-ram-model" style="width:0%"></div>
+            <div id="ramCacheFill" class="bar-fill-ram-cache" style="width:0%"></div>
+          </div>
+          <div id="ramLegend" class="bar-legend"></div>
         </div>
-        <div class="bar-wrap">
-          <div id="ramModelFill" class="bar-fill-ram-model" style="width:0%"></div>
-          <div id="ramCacheFill" class="bar-fill-ram-cache" style="width:0%"></div>
-        </div>
-        <div id="ramLegend" class="bar-legend"></div>
 
         <div id="cfgError" class="verdict err hidden"></div>
 
@@ -706,6 +708,11 @@ function getPrimaryGpu() {
   return devs[0];
 }
 
+function isUnifiedMemory() {
+  const gpu = getPrimaryGpu();
+  return Boolean(sysInfo?.unified_memory || (gpu && gpu.type === 'igpu'));
+}
+
 function fmtGB(b) { return `${(b / GiB).toFixed(1)} GB`; }
 function fmtBytes(b) {
   if (!b || b <= 0) return '0 B';
@@ -776,16 +783,19 @@ function estimateMemory(p, opts = {}) {
   const autoCacheB = Math.max(64 * MiB, autoTargetTok * attnBpt + recrCkpt * 24);
   const cacheB = (manualMb !== null && !isNaN(manualMb) && manualMb >= 0) ? manualMb * MiB : autoCacheB;
 
-  const vramCacheB = storage === 'vram' ? cacheB : 0;
-  const ramCacheOnlyB = storage === 'ram' ? cacheB : 0;
-  const ramTotalB = ramWeightsB + ramCacheOnlyB;
-  const ctxVramB = activeKvB + activeRecrB + scratchB;
-  const modelVram = weightsB + ctxVramB + vramCacheB;
-  const totalVram = modelVram + gameReserveB;
-
   const gpu = getPrimaryGpu();
-  const gpuTotal = gpu ? gpu.memory_total : 0;
-  const ramAvail = sysInfo?.ram_available_bytes || (16 * GiB);
+  const unified = isUnifiedMemory();
+  const ramTotal = sysInfo?.ram_total_bytes || 0;
+  const ramAvail = sysInfo?.ram_available_bytes || 0;
+  const gpuTotal = unified ? ramTotal : (gpu ? gpu.memory_total : 0);
+
+  const vramCacheB = (unified || storage === 'vram') ? cacheB : 0;
+  const ramCacheOnlyB = (!unified && storage === 'ram') ? cacheB : 0;
+  const ramTotalB = unified ? 0 : (ramWeightsB + ramCacheOnlyB);
+  const ctxVramB = activeKvB + activeRecrB + scratchB;
+  const effectiveWeightsB = unified ? (p.weights_bytes || weightsB) : weightsB;
+  const modelVram = effectiveWeightsB + ctxVramB + vramCacheB;
+  const totalVram = modelVram + gameReserveB;
   const freeForGame = Math.max(0, gpuTotal - modelVram);
 
   let fit = 'ok'; // ok | warn | err
@@ -799,7 +809,8 @@ function estimateMemory(p, opts = {}) {
     }
   }
   return {
-    weightsB,
+    unified,
+    weightsB: effectiveWeightsB,
     ctxVramB,
     vramCacheB,
     modelVram,
@@ -809,6 +820,7 @@ function estimateMemory(p, opts = {}) {
     ramCacheOnlyB,
     ramTotalB,
     gpuTotal,
+    ramTotal,
     ramAvail,
     fit,
     freeForGame,
@@ -872,13 +884,20 @@ async function init() {
 
 function renderHardwareStrip() {
   const gpu = getPrimaryGpu();
+  const unified = isUnifiedMemory();
   const ramTot = fmtGB(sysInfo.ram_total_bytes);
+  const ramFree = fmtGB(sysInfo.ram_available_bytes);
   const apiUrl = `http://${serverStatus.host}:${serverStatus.port}/v1`;
-  const gpuTxt = gpu
-    ? `<b>${escapeHtml(gpu.description || gpu.name)}</b> (${fmtGB(gpu.memory_total)} VRAM)`
-    : `<b>CPU Mode</b> (no dedicated GPU detected)`;
+  let pcTxt = '';
+  if (unified && gpu) {
+    pcTxt = `<b>${escapeHtml(gpu.description || gpu.name)}</b> · <b>${ramTot}</b> Unified Memory (${ramFree} available)`;
+  } else if (gpu) {
+    pcTxt = `<b>${escapeHtml(gpu.description || gpu.name)}</b> (${fmtGB(gpu.memory_total)} VRAM) · <b>${ramTot}</b> RAM`;
+  } else {
+    pcTxt = `<b>CPU Mode</b> · <b>${ramTot}</b> RAM`;
+  }
   document.getElementById('hwStrip').innerHTML = `
-    <div>Your PC: ${gpuTxt} · <b>${ramTot}</b> RAM</div>
+    <div>Your PC: ${pcTxt}</div>
     <div class="row-inline">
       <span style="font-size:12px">COVAS:NEXT Endpoint:</span>
       <span class="endpoint-pill">
@@ -965,12 +984,15 @@ function recalcEstimates() {
     ? meta.tagline
     : `Custom local model · ${(p.weights_bytes / GiB).toFixed(1)} GB`;
 
-  // GPU bar: AI (Weights/Context/Cache) on LHS, empty gray in middle, striped Game Reserve pinned to RHS
+  // GPU (or Unified Memory) bar: AI on LHS, empty gray in middle, striped Game Reserve pinned to RHS
   const vDenom = Math.max(est.gpuTotal || est.modelVram, est.modelVram, 1);
   const pctOf = (b, d) => `${Math.max(0, Math.min(100, (b / d) * 100)).toFixed(2)}%`;
   const reserveShownB = est.gpuTotal > 0 ? Math.min(est.gameReserveB, est.gpuTotal) : 0;
+  document.getElementById('vramTitle').textContent = est.unified
+    ? 'Unified Memory (GPU + RAM)'
+    : 'Graphics Card Memory (VRAM)';
   document.getElementById('vramLabel').textContent = est.gpuTotal > 0
-    ? `${fmtGB(est.modelVram)} AI / ${fmtGB(est.gpuTotal)} GPU`
+    ? `${fmtGB(est.modelVram)} AI / ${fmtGB(est.gpuTotal)}${est.unified ? ` (${fmtGB(est.ramAvail)} avail)` : ' GPU'}`
     : fmtGB(est.modelVram);
 
   document.getElementById('vramWeightsFill').style.width = pctOf(est.weightsB, vDenom);
@@ -992,17 +1014,20 @@ function recalcEstimates() {
   if (reserveShownB > 0) vLeg.push(`<span><i class="dot" style="${reserveDotStyle}"></i>Game Reserve (${fmtGB(reserveShownB)})</span>`);
   document.getElementById('vramLegend').innerHTML = vLeg.join('');
 
-  // RAM bar: Model RAM + Prompt Cache RAM
-  const rDenom = Math.max(est.ramAvail, est.ramTotalB, 1);
-  document.getElementById('ramLabel').textContent = `${fmtBytes(est.ramTotalB)} / ${fmtGB(est.ramAvail)} free`;
-  document.getElementById('ramModelFill').style.width = pctOf(est.ramWeightsB, rDenom);
-  document.getElementById('ramCacheFill').style.width = pctOf(est.ramCacheOnlyB, rDenom);
+  // Separate RAM bar (hidden on Unified Memory systems like Apple Silicon)
+  document.getElementById('ramMeterSection').classList.toggle('hidden', est.unified);
+  if (!est.unified) {
+    const rDenom = Math.max(est.ramAvail, est.ramTotalB, 1);
+    document.getElementById('ramLabel').textContent = `${fmtBytes(est.ramTotalB)} / ${fmtGB(est.ramAvail)} free`;
+    document.getElementById('ramModelFill').style.width = pctOf(est.ramWeightsB, rDenom);
+    document.getElementById('ramCacheFill').style.width = pctOf(est.ramCacheOnlyB, rDenom);
 
-  const rLeg = [];
-  if (est.ramWeightsB > 0) rLeg.push(`<span><i class="dot" style="background:#10b981"></i>Model (${fmtBytes(est.ramWeightsB)})</span>`);
-  if (est.ramCacheOnlyB > 0) rLeg.push(`<span><i class="dot" style="background:#a855f7"></i>Cache (${fmtBytes(est.ramCacheOnlyB)})</span>`);
-  if (!rLeg.length) rLeg.push(`<span>0 MB used</span>`);
-  document.getElementById('ramLegend').innerHTML = rLeg.join('');
+    const rLeg = [];
+    if (est.ramWeightsB > 0) rLeg.push(`<span><i class="dot" style="background:#10b981"></i>Model (${fmtBytes(est.ramWeightsB)})</span>`);
+    if (est.ramCacheOnlyB > 0) rLeg.push(`<span><i class="dot" style="background:#a855f7"></i>Cache (${fmtBytes(est.ramCacheOnlyB)})</span>`);
+    if (!rLeg.length) rLeg.push(`<span>0 MB used</span>`);
+    document.getElementById('ramLegend').innerHTML = rLeg.join('');
+  }
 
   // Plain-English verdict
   const vBox = document.getElementById('verdictBox');

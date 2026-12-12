@@ -12,7 +12,11 @@
 
 #if defined(_WIN32)
 #  include <windows.h>
-#elif defined(__unix__) || defined(__APPLE__)
+#elif defined(__APPLE__)
+#  include <mach/mach.h>
+#  include <mach/vm_statistics.h>
+#  include <unistd.h>
+#elif defined(__unix__)
 #  include <unistd.h>
 #endif
 
@@ -39,7 +43,7 @@ uint64_t read_total_ram_bytes() {
         return static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
     }
 #endif
-    return 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    return 0;
 }
 
 uint64_t read_avail_ram_bytes() {
@@ -61,8 +65,23 @@ uint64_t read_avail_ram_bytes() {
             }
         }
     }
+#elif defined(__APPLE__)
+    mach_port_t host_port = mach_host_self();
+    vm_size_t page_size = 0;
+    vm_statistics64_data_t vm_stats{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_page_size(host_port, &page_size) == KERN_SUCCESS &&
+        host_statistics64(
+            host_port, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm_stats), &count
+        ) == KERN_SUCCESS) {
+        const uint64_t avail_pages =
+            static_cast<uint64_t>(vm_stats.free_count) +
+            static_cast<uint64_t>(vm_stats.inactive_count) +
+            static_cast<uint64_t>(vm_stats.purgeable_count);
+        return avail_pages * static_cast<uint64_t>(page_size);
+    }
 #endif
-    return read_total_ram_bytes() / 2ULL;
+    return 0;
 }
 
 std::string take_c_string(char* p) {
@@ -192,6 +211,11 @@ int AppServer::start() {
         }
         out["ram_total_bytes"] = read_total_ram_bytes();
         out["ram_available_bytes"] = read_avail_ram_bytes();
+#if defined(__APPLE__) && defined(__aarch64__)
+        out["unified_memory"] = true;
+#else
+        out["unified_memory"] = false;
+#endif
         out["models_dir"] = downloader_.models_dir();
         try {
             out["model_catalog"] = json::parse(kEmbeddedModelProfilesJson);
