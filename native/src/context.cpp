@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "covas/backend.hpp"
-#include "llama-context.h"
 #include "llama.h"
 
 namespace covas {
@@ -348,12 +347,7 @@ bool Context::memory_can_shift() const {
 
 bool Context::kv_update(bool optimize) {
     require_memory();
-    ctx_->sched_reserve();
-    const bool updated = ctx_->memory_update(optimize);
-    if (updated) {
-        llama_synchronize(ctx_);
-    }
-    return updated;
+    return llama_memory_update_ext(ctx_, optimize);
 }
 
 size_t Context::state_seq_get_size(int32_t seq_id, uint32_t flags) {
