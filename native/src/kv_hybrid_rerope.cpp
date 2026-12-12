@@ -709,7 +709,20 @@ FinalizeResult HybridReRopeKvCacheManager::finalize_request(
     const double now_mono = now_mono_s();
     const int32_t scratch_seq = (result.seq_id == 0) ? 1 : 0;
 
-    json stored_items = json::array();
+    struct PendingAdmit {
+        std::string hash;
+        std::string name;
+        std::string role;
+        std::vector<int32_t> tokens;
+        std::shared_ptr<StateBlob> blob;
+        int32_t start_pos = 0;
+        uint64_t sz = 0;
+        std::string blob_storage;
+        bool is_pinned = false;
+    };
+    std::vector<PendingAdmit> pending;
+    uint64_t pending_bytes = 0;
+
     for (const auto& nr : result.new_segments) {
         const auto& seg = nr.segment;
         if (seg.content_hash.empty() || task.entries.count(seg.content_hash)) {
@@ -728,34 +741,90 @@ FinalizeResult HybridReRopeKvCacheManager::finalize_request(
             ctx_->kv_seq_rm(scratch_seq, -1, -1);
         }
         const uint64_t sz = blob ? blob->size_bytes() : 0;
+        if (pruning_.max_bytes > 0 && sz > pruning_.max_bytes) {
+            if (blob) {
+                blob->release();
+            }
+            continue;
+        }
         const std::string blob_storage = (blob && blob->is_on_device()) ? "vram" : "ram";
         const bool is_pinned = pruning_.pin_task_root &&
             (seg.pinned || seg.content_hash == result.task_hash);
-        ++insert_order_;
-        task.entries[seg.content_hash] = Entry{
+        pending_bytes += sz;
+        pending.push_back(PendingAdmit{
             seg.content_hash, seg.name, seg.role, seg.tokens, std::move(blob),
-            nr.start_pos, 0, now_wall, now_wall, now_mono, access_seq_, task.request_count,
-            is_pinned, insert_order_
-        };
-        ++fin.stored_entries;
-        fin.stored_bytes += sz;
-        stored_items.push_back({
-            {"id", result.task_hash + ":" + seg.content_hash},
-            {"task_hash", result.task_hash},
-            {"msg_hash", seg.content_hash},
-            {"name", seg.name},
-            {"role", seg.role},
-            {"n_tokens", static_cast<int32_t>(seg.tokens.size())},
-            {"size_bytes", sz},
-            {"storage", blob_storage},
-            {"reuse_count", 0},
-            {"pinned", is_pinned},
-            {"insert_order", insert_order_},
+            nr.start_pos, sz, blob_storage, is_pinned,
         });
     }
 
     ctx_->kv_clear(false);
-    const auto pr = prune();
+
+    // Evict BEFORE admitting new entries so space is freed first and brand-new chunks
+    // are never immediately evicted in the same commit.
+    PruneResult pr;
+    {
+        auto [cur_e, cur_b] = total_usage();
+        const bool need_b = pruning_.max_bytes > 0 && (cur_b + pending_bytes > pruning_.max_bytes);
+        const bool need_e = pruning_.max_entries > 0 && (cur_e + pending.size() > pruning_.max_entries);
+        if (need_b || need_e) {
+            std::optional<uint64_t> tgt_b;
+            std::optional<uint64_t> tgt_e;
+            if (pruning_.max_bytes > 0) {
+                tgt_b = (pruning_.max_bytes > pending_bytes)
+                    ? (pruning_.max_bytes - pending_bytes)
+                    : 1;
+            }
+            if (pruning_.max_entries > 0) {
+                tgt_e = (pruning_.max_entries > pending.size())
+                    ? (pruning_.max_entries - pending.size())
+                    : 1;
+            }
+            pr = prune(tgt_b, tgt_e);
+        }
+    }
+
+    json stored_items = json::array();
+    auto [after_e, after_b] = total_usage();
+    auto& task_ref = tasks_[result.task_hash];
+    for (auto& pa : pending) {
+        if (task_ref.entries.count(pa.hash)) {
+            if (pa.blob) pa.blob->release();
+            continue;
+        }
+        // Skip admitting non-pinned entries that still exceed budget even after eviction
+        if (!pa.is_pinned) {
+            if ((pruning_.max_bytes > 0 && after_b + pa.sz > pruning_.max_bytes) ||
+                (pruning_.max_entries > 0 && after_e + 1 > pruning_.max_entries)) {
+                if (pa.blob) pa.blob->release();
+                continue;
+            }
+        }
+        ++insert_order_;
+        task_ref.entries[pa.hash] = Entry{
+            pa.hash, pa.name, pa.role, std::move(pa.tokens), std::move(pa.blob),
+            pa.start_pos, 0, now_wall, now_wall, now_mono, access_seq_, task_ref.request_count,
+            pa.is_pinned, insert_order_
+        };
+        ++after_e;
+        after_b += pa.sz;
+        ++fin.stored_entries;
+        fin.stored_bytes += pa.sz;
+        stored_items.push_back({
+            {"id", result.task_hash + ":" + pa.hash},
+            {"task_hash", result.task_hash},
+            {"task_tag", result.task_hash.substr(0, std::min<size_t>(12, result.task_hash.size()))},
+            {"msg_hash", pa.hash},
+            {"name", pa.name},
+            {"role", pa.role},
+            {"n_tokens", static_cast<int32_t>(task_ref.entries[pa.hash].tokens.size())},
+            {"size_bytes", pa.sz},
+            {"storage", pa.blob_storage},
+            {"reuse_count", 0},
+            {"pinned", pa.is_pinned},
+            {"insert_order", insert_order_},
+        });
+    }
+
     fin.evicted_entries = pr.evicted_entries;
     fin.evicted_bytes = pr.evicted_bytes;
     fin.cache_prune_ms = pr.prune_ms;
@@ -801,8 +870,68 @@ PruneResult HybridReRopeKvCacheManager::prune(
     const uint64_t soft_b = lim_b > 0 ? static_cast<uint64_t>(lim_b * pruning_.target_ratio) : 0;
     const uint64_t soft_e = lim_e > 0 ? static_cast<uint64_t>(lim_e * pruning_.target_ratio) : 0;
 
+    // 1. Keep unpinned recurrent checkpoints bounded (at most 35% of max_bytes) so
+    //    checkpoints never starve attention chunk cache across multiple tasks.
+    auto evict_recr_checkpoints = [&](uint64_t byte_goal) {
+        struct RCand {
+            int64_t last_seq;
+            std::string th;
+            std::string ah;
+        };
+        std::vector<RCand> rcands;
+        uint64_t recr_total_b = 0;
+        for (const auto& [th, ckpts] : recr_ckpts_) {
+            if (!task_hash.empty() && th != task_hash) continue;
+            for (const auto& [ah, c] : ckpts) {
+                const uint64_t sz = c.blob ? c.blob->size_bytes() : 0;
+                recr_total_b += sz;
+                if (c.pinned && !include_pinned) continue;
+                rcands.push_back({c.last_used_seq, th, ah});
+            }
+        }
+        std::sort(rcands.begin(), rcands.end(), [](const RCand& a, const RCand& b) {
+            return a.last_seq < b.last_seq;
+        });
+        for (const auto& rc : rcands) {
+            if (recr_total_b <= byte_goal) break;
+            auto tit = recr_ckpts_.find(rc.th);
+            if (tit == recr_ckpts_.end()) continue;
+            auto cit = tit->second.find(rc.ah);
+            if (cit == tit->second.end()) continue;
+            const uint64_t sz = cit->second.blob ? cit->second.blob->size_bytes() : 0;
+            if (cit->second.blob) cit->second.blob->release();
+            tit->second.erase(cit);
+            if (tit->second.empty()) recr_ckpts_.erase(tit);
+            recr_total_b = recr_total_b >= sz ? (recr_total_b - sz) : 0;
+            cur_b = cur_b >= sz ? (cur_b - sz) : 0;
+            total_evicted_bytes_ += sz;
+            res.evicted_bytes += sz;
+        }
+    };
+
+    if (pruning_.max_bytes > 0) {
+        const uint64_t max_recr_b = static_cast<uint64_t>(pruning_.max_bytes * 0.35);
+        evict_recr_checkpoints(max_recr_b);
+    }
+
+    // 2. Compute per-task byte share so a single bursty append-only task (e.g. web_search)
+    //    evicts its own low-reuse chunks before wiping out another active task's cache.
+    std::unordered_map<std::string, uint64_t> task_bytes;
+    for (const auto& [th, t] : tasks_) {
+        uint64_t tb = 0;
+        for (const auto& [_, e] : t.entries) {
+            tb += e.blob ? e.blob->size_bytes() : 0;
+        }
+        task_bytes[th] = tb;
+    }
+    const bool multi_task = tasks_.size() > 1;
+    const uint64_t fair_task_b = (multi_task && pruning_.max_bytes > 0)
+        ? static_cast<uint64_t>(pruning_.max_bytes * 0.60)
+        : 0;
+
     struct Cand {
         int tier;
+        int32_t reuse_count;
         int64_t last_seq;
         std::string th;
         std::string mh;
@@ -812,20 +941,31 @@ PruneResult HybridReRopeKvCacheManager::prune(
         if (!task_hash.empty() && th != task_hash) {
             continue;
         }
+        const bool task_over_share = fair_task_b > 0 && task_bytes[th] > fair_task_b;
         for (const auto& [mh, e] : t.entries) {
             if (e.pinned && !include_pinned) {
                 continue;
             }
             const int64_t t_idle = std::max<int64_t>(0, t.request_count - e.last_used_task_req);
-            cands.push_back({t_idle >= 1 ? 0 : 1, e.last_used_seq, th, mh});
+            int tier = 4;
+            if (t_idle >= 1) {
+                tier = 0; // dead in latest turn
+            } else if (e.reuse_count == 0) {
+                tier = task_over_share ? 1 : 2; // never-reused live chunk (overflowing task first)
+            } else {
+                tier = task_over_share ? 3 : 4; // proven reused live chunk (overflowing task first)
+            }
+            cands.push_back({tier, e.reuse_count, e.last_used_seq, th, mh});
         }
     }
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-        return std::tie(a.tier, a.last_seq) < std::tie(b.tier, b.last_seq);
+        return std::tie(a.tier, a.reuse_count, a.last_seq) < std::tie(b.tier, b.reuse_count, b.last_seq);
     });
     for (const auto& c : cands) {
-        if ((soft_b == 0 || cur_b <= soft_b) && (soft_e == 0 || cur_e <= soft_e)) {
-            break;
+        const bool need_soft = (soft_b > 0 && cur_b > soft_b) || (soft_e > 0 && cur_e > soft_e);
+        const bool need_hard = (lim_b > 0 && cur_b > lim_b) || (lim_e > 0 && cur_e > lim_e);
+        if (c.tier == 0 ? !need_soft : !need_hard) {
+            continue;
         }
         auto tit = tasks_.find(c.th);
         if (tit == tasks_.end()) {
@@ -840,6 +980,9 @@ PruneResult HybridReRopeKvCacheManager::prune(
             eit->second.blob->release();
         }
         tit->second.entries.erase(eit);
+        if (tit->second.entries.empty()) {
+            tasks_.erase(tit);
+        }
         ++total_evicted_entries_;
         total_evicted_bytes_ += sz;
         res.evicted_ids.push_back(c.th + ":" + c.mh);
@@ -849,6 +992,12 @@ PruneResult HybridReRopeKvCacheManager::prune(
         res.evicted_bytes += sz;
         res.evicted_hashes.push_back(c.mh);
     }
+
+    // 3. Final fallback: if still over byte limit, evict remaining unpinned recurrent checkpoints
+    if (lim_b > 0 && cur_b > lim_b) {
+        evict_recr_checkpoints(0);
+    }
+
     if (res.evicted_entries > 0) {
         ++prune_count_;
     }
