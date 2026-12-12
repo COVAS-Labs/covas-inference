@@ -173,11 +173,19 @@ NativeEngine::NativeEngine(const EngineConfig& config) : config_(config) {
     filename_ = p.filename().string();
     model_id_ = config_.model_alias.empty() ? p.stem().string() : config_.model_alias;
 
+    const bool cpu_only = (config_.device == "cpu" || config_.device == "CPU");
+    if (cpu_only) {
+        config_.n_gpu_layers = 0;
+        config_.offload_kqv = false;
+        config_.kv_cache_storage = "ram";
+    }
+
     ModelConfig mcfg;
     mcfg.model_path = config_.model_path;
     mcfg.n_gpu_layers = config_.n_gpu_layers;
     mcfg.main_gpu = config_.main_gpu;
     mcfg.split_mode = config_.split_mode;
+    mcfg.device = config_.device;
     mcfg.check_tensors = config_.check_tensors;
     model_ = Model::load(mcfg);
 
@@ -260,6 +268,7 @@ std::shared_ptr<NativeEngine> NativeEngine::from_json(const std::string& config_
     if (j.contains("n_gpu_layers")) cfg.n_gpu_layers = j["n_gpu_layers"];
     if (j.contains("main_gpu")) cfg.main_gpu = j["main_gpu"];
     if (j.contains("split_mode")) cfg.split_mode = j["split_mode"];
+    if (j.contains("device") && j["device"].is_string()) cfg.device = j["device"].get<std::string>();
     if (j.contains("n_ctx")) cfg.n_ctx = j["n_ctx"];
     if (j.contains("n_batch")) cfg.n_batch = j["n_batch"];
     if (j.contains("n_ubatch")) cfg.n_ubatch = j["n_ubatch"];

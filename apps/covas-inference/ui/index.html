@@ -437,25 +437,28 @@
 
         <div id="verdictBox" class="verdict">Checking hardware compatibility…</div>
 
-        <div class="meter-lbl">
-          <span id="vramTitle">Graphics Card Memory (VRAM)</span>
-          <strong id="vramLabel">—</strong>
+        <div id="vramMeterSection">
+          <div class="meter-lbl">
+            <span id="vramTitle">Graphics Card Memory (VRAM)</span>
+            <strong id="vramLabel">—</strong>
+          </div>
+          <div class="bar-wrap">
+            <div id="vramWeightsFill" class="bar-fill-weights" style="width:0%"></div>
+            <div id="vramCtxFill" class="bar-fill-ctx" style="width:0%"></div>
+            <div id="vramCacheFill" class="bar-fill-cache" style="width:0%"></div>
+            <div id="vramReserveOverlay" class="bar-reserve-overlay" style="width:0%"></div>
+          </div>
+          <div id="vramLegend" class="bar-legend"></div>
         </div>
-        <div class="bar-wrap">
-          <div id="vramWeightsFill" class="bar-fill-weights" style="width:0%"></div>
-          <div id="vramCtxFill" class="bar-fill-ctx" style="width:0%"></div>
-          <div id="vramCacheFill" class="bar-fill-cache" style="width:0%"></div>
-          <div id="vramReserveOverlay" class="bar-reserve-overlay" style="width:0%"></div>
-        </div>
-        <div id="vramLegend" class="bar-legend"></div>
 
         <div id="ramMeterSection">
           <div class="meter-lbl">
-            <span>System Memory (RAM)</span>
+            <span id="ramTitle">System Memory (RAM)</span>
             <strong id="ramLabel">—</strong>
           </div>
           <div class="bar-wrap">
             <div id="ramModelFill" class="bar-fill-ram-model" style="width:0%"></div>
+            <div id="ramCtxFill" class="bar-fill-ctx" style="width:0%"></div>
             <div id="ramCacheFill" class="bar-fill-ram-cache" style="width:0%"></div>
           </div>
           <div id="ramLegend" class="bar-legend"></div>
@@ -682,6 +685,7 @@ let serverStatus = null;
 let catalog = {};
 let localModels = { models_dir: '', files: [], by_filename: {} };
 let selectedCatalogKey = '';
+let selectedDeviceName = ''; // '' = auto/best GPU, 'cpu' = CPU-only, or ggml device name (e.g. 'Vulkan0')
 let activeProfile = null;
 let dlPollTimer = null;
 let dlState = { status: 'idle' };
@@ -701,22 +705,35 @@ function showTab(name) {
   document.getElementById('tabRuntime').classList.toggle('active', name === 'runtime');
 }
 
-function getPrimaryGpu() {
+function getSelectableGpus() {
   const all = sysInfo?.backend?.devices || [];
-  const dgpus = all.filter(d => d.type === 'gpu');
-  if (dgpus.length) {
-    dgpus.sort((a, b) => (b.memory_total || 0) - (a.memory_total || 0));
-    return dgpus[0];
+  const dgpus = all.filter(d => d.type === 'gpu').sort((a, b) => (b.memory_total || 0) - (a.memory_total || 0));
+  const igpus = all.filter(d => d.type === 'igpu').sort((a, b) => (b.memory_total || 0) - (a.memory_total || 0));
+  return [...dgpus, ...igpus];
+}
+
+function getPrimaryGpu() {
+  if (selectedDeviceName === 'cpu') return null;
+  const gpus = getSelectableGpus();
+  if (!gpus.length) return null;
+  if (selectedDeviceName) {
+    const match = gpus.find(d => d.name === selectedDeviceName);
+    if (match) return match;
   }
-  const igpus = all.filter(d => d.type === 'igpu');
-  if (!igpus.length) return null;
-  igpus.sort((a, b) => (b.memory_total || 0) - (a.memory_total || 0));
-  return igpus[0];
+  return gpus[0];
 }
 
 function isUnifiedMemory() {
+  if (selectedDeviceName === 'cpu') return false;
   const gpu = getPrimaryGpu();
-  return Boolean(sysInfo?.unified_memory || (gpu && gpu.type === 'igpu'));
+  if (!gpu) return false;
+  return Boolean(sysInfo?.unified_memory || gpu.type === 'igpu');
+}
+
+function onDeviceChange(devName) {
+  selectedDeviceName = devName;
+  renderCatalog();
+  recalcEstimates();
 }
 
 function fmtGB(b) { return `${(b / GiB).toFixed(1)} GB`; }
@@ -790,22 +807,28 @@ function estimateMemory(p, opts = {}) {
   const cacheB = (manualMb !== null && !isNaN(manualMb) && manualMb >= 0) ? manualMb * MiB : autoCacheB;
 
   const gpu = getPrimaryGpu();
+  const cpuMode = !gpu;
   const unified = isUnifiedMemory();
   const ramTotal = sysInfo?.ram_total_bytes || 0;
   const ramAvail = sysInfo?.ram_available_bytes || 0;
   const gpuTotal = unified ? ramTotal : (gpu ? gpu.memory_total : 0);
 
-  const vramCacheB = (unified || storage === 'vram') ? cacheB : 0;
-  const ramCacheOnlyB = (!unified && storage === 'ram') ? cacheB : 0;
-  const ramTotalB = unified ? 0 : (ramWeightsB + ramCacheOnlyB);
   const ctxVramB = activeKvB + activeRecrB + scratchB;
-  const effectiveWeightsB = unified ? (p.weights_bytes || weightsB) : weightsB;
-  const modelVram = effectiveWeightsB + ctxVramB + vramCacheB;
-  const totalVram = modelVram + gameReserveB;
-  const freeForGame = Math.max(0, gpuTotal - modelVram);
+  const vramCacheB = (!cpuMode && (unified || storage === 'vram')) ? cacheB : 0;
+  const ramCacheOnlyB = (cpuMode || (!unified && storage === 'ram')) ? cacheB : 0;
+  const effectiveWeightsB = (cpuMode || unified) ? (p.weights_bytes || weightsB) : weightsB;
+  const ramModelB = cpuMode ? effectiveWeightsB : (unified ? 0 : ramWeightsB);
+  const ramCtxB = cpuMode ? ctxVramB : 0;
+  const ramTotalB = unified ? 0 : (ramModelB + ramCtxB + ramCacheOnlyB);
+  const modelVram = cpuMode ? 0 : (effectiveWeightsB + ctxVramB + vramCacheB);
+  const totalVram = cpuMode ? 0 : (modelVram + gameReserveB);
+  const freeForGame = cpuMode ? 0 : Math.max(0, gpuTotal - modelVram);
 
   let fit = 'ok'; // ok | warn | err
-  if (gpuTotal > 0) {
+  if (cpuMode) {
+    if (ramTotal > 0 && ramTotalB > ramTotal * 0.9) fit = 'err';
+    else if (ramAvail > 0 && ramTotalB > ramAvail) fit = 'warn';
+  } else if (gpuTotal > 0) {
     if (totalVram <= gpuTotal) {
       fit = 'ok';
     } else if (modelVram < gpuTotal * 0.92 && freeForGame >= Math.max(2.0 * GiB, gameReserveB * 0.55)) {
@@ -815,6 +838,7 @@ function estimateMemory(p, opts = {}) {
     }
   }
   return {
+    cpuMode,
     unified,
     weightsB: effectiveWeightsB,
     ctxVramB,
@@ -822,7 +846,8 @@ function estimateMemory(p, opts = {}) {
     modelVram,
     gameReserveB,
     totalVram,
-    ramWeightsB,
+    ramWeightsB: ramModelB,
+    ramCtxB,
     ramCacheOnlyB,
     ramTotalB,
     gpuTotal,
@@ -889,21 +914,29 @@ async function init() {
 }
 
 function renderHardwareStrip() {
-  const gpu = getPrimaryGpu();
-  const unified = isUnifiedMemory();
+  const gpus = getSelectableGpus();
+  if (!selectedDeviceName) {
+    selectedDeviceName = gpus.length ? gpus[0].name : 'cpu';
+  }
   const ramTot = fmtGB(sysInfo.ram_total_bytes);
   const ramFree = fmtGB(sysInfo.ram_available_bytes);
   const apiUrl = `http://${serverStatus.host}:${serverStatus.port}/v1`;
-  let pcTxt = '';
-  if (unified && gpu) {
-    pcTxt = `<b>${escapeHtml(gpu.description || gpu.name)}</b> · <b>${ramTot}</b> Unified Memory (${ramFree} available)`;
-  } else if (gpu) {
-    pcTxt = `<b>${escapeHtml(gpu.description || gpu.name)}</b> (${fmtGB(gpu.memory_total)} VRAM) · <b>${ramTot}</b> RAM`;
-  } else {
-    pcTxt = `<b>CPU Mode</b> · <b>${ramTot}</b> RAM`;
-  }
+
+  const devOpts = gpus.map(d => {
+    const isUni = Boolean(sysInfo?.unified_memory || d.type === 'igpu');
+    const lbl = isUni
+      ? `${d.description || d.name} (Unified · ${ramTot})`
+      : `${d.description || d.name} (${fmtGB(d.memory_total)} VRAM)`;
+    return `<option value="${escapeHtml(d.name)}"${selectedDeviceName === d.name ? ' selected' : ''}>${escapeHtml(lbl)}</option>`;
+  });
+  devOpts.push(`<option value="cpu"${selectedDeviceName === 'cpu' ? ' selected' : ''}>CPU (System RAM · ${ramTot})</option>`);
+
   document.getElementById('hwStrip').innerHTML = `
-    <div>Your PC: ${pcTxt}</div>
+    <div class="row-inline" style="flex-wrap:wrap">
+      <span>Device:</span>
+      <select id="selDevice" style="width:auto;max-width:340px;padding:3px 8px;font-size:12px" onchange="onDeviceChange(this.value)">${devOpts.join('')}</select>
+      <span>· <b>${ramTot}</b> RAM (${ramFree} free)</span>
+    </div>
     <div class="row-inline">
       <span style="font-size:12px">COVAS:NEXT Endpoint:</span>
       <span class="endpoint-pill">
@@ -990,46 +1023,54 @@ function recalcEstimates() {
     ? meta.tagline
     : `Custom local model · ${(p.weights_bytes / GiB).toFixed(1)} GB`;
 
-  // GPU (or Unified Memory) bar: AI on LHS, empty gray in middle, striped Game Reserve pinned to RHS
-  const vDenom = Math.max(est.gpuTotal || est.modelVram, est.modelVram, 1);
+  // GPU (or Unified Memory) bar — hidden in CPU-only mode
   const pctOf = (b, d) => `${Math.max(0, Math.min(100, (b / d) * 100)).toFixed(2)}%`;
-  const reserveShownB = est.gpuTotal > 0 ? Math.min(est.gameReserveB, est.gpuTotal) : 0;
-  document.getElementById('vramTitle').textContent = est.unified
-    ? 'Unified Memory (GPU + RAM)'
-    : 'Graphics Card Memory (VRAM)';
-  document.getElementById('vramLabel').textContent = est.gpuTotal > 0
-    ? `${fmtGB(est.modelVram)} AI / ${fmtGB(est.gpuTotal)}${est.unified ? ` (${fmtGB(est.ramAvail)} avail)` : ' GPU'}`
-    : fmtGB(est.modelVram);
+  document.getElementById('vramMeterSection').classList.toggle('hidden', est.cpuMode);
+  if (!est.cpuMode) {
+    const vDenom = Math.max(est.gpuTotal || est.modelVram, est.modelVram, 1);
+    const reserveShownB = est.gpuTotal > 0 ? Math.min(est.gameReserveB, est.gpuTotal) : 0;
+    document.getElementById('vramTitle').textContent = est.unified
+      ? 'Unified Memory (GPU + RAM)'
+      : 'Graphics Card Memory (VRAM)';
+    document.getElementById('vramLabel').textContent = est.gpuTotal > 0
+      ? `${fmtGB(est.modelVram)} AI / ${fmtGB(est.gpuTotal)}${est.unified ? ` (${fmtGB(est.ramAvail)} avail)` : ' GPU'}`
+      : fmtGB(est.modelVram);
 
-  document.getElementById('vramWeightsFill').style.width = pctOf(est.weightsB, vDenom);
-  document.getElementById('vramCtxFill').style.width = pctOf(est.ctxVramB, vDenom);
-  document.getElementById('vramCacheFill').style.width = pctOf(est.vramCacheB, vDenom);
-  const rOv = document.getElementById('vramReserveOverlay');
-  rOv.style.width = reserveShownB > 0 ? pctOf(reserveShownB, vDenom) : '0%';
-  rOv.className = `bar-reserve-overlay${est.fit === 'err' ? ' err' : est.fit === 'warn' ? ' warn' : ''}`;
+    document.getElementById('vramWeightsFill').style.width = pctOf(est.weightsB, vDenom);
+    document.getElementById('vramCtxFill').style.width = pctOf(est.ctxVramB, vDenom);
+    document.getElementById('vramCacheFill').style.width = pctOf(est.vramCacheB, vDenom);
+    const rOv = document.getElementById('vramReserveOverlay');
+    rOv.style.width = reserveShownB > 0 ? pctOf(reserveShownB, vDenom) : '0%';
+    rOv.className = `bar-reserve-overlay${est.fit === 'err' ? ' err' : est.fit === 'warn' ? ' warn' : ''}`;
 
-  const reserveDotStyle = est.fit === 'err'
-    ? 'background:repeating-linear-gradient(-45deg,#ef4444 0 2px,transparent 2px 4px);border:1px solid #ef4444'
-    : est.fit === 'warn'
-      ? 'background:repeating-linear-gradient(-45deg,#f59e0b 0 2px,transparent 2px 4px);border:1px solid #f59e0b'
-      : 'background:repeating-linear-gradient(-45deg,rgba(255,255,255,.75) 0 2px,transparent 2px 4px);border:1px solid rgba(255,255,255,.5)';
-  const vLeg = [];
-  vLeg.push(`<span><i class="dot" style="background:#10b981"></i>Weights (${fmtGB(est.weightsB)})</span>`);
-  vLeg.push(`<span><i class="dot" style="background:#3b82f6"></i>Context (${fmtBytes(est.ctxVramB)})</span>`);
-  if (est.vramCacheB > 0) vLeg.push(`<span><i class="dot" style="background:#a855f7"></i>Cache (${fmtBytes(est.vramCacheB)})</span>`);
-  if (reserveShownB > 0) vLeg.push(`<span><i class="dot" style="${reserveDotStyle}"></i>Game Reserve (${fmtGB(reserveShownB)})</span>`);
-  document.getElementById('vramLegend').innerHTML = vLeg.join('');
+    const reserveDotStyle = est.fit === 'err'
+      ? 'background:repeating-linear-gradient(-45deg,#ef4444 0 2px,transparent 2px 4px);border:1px solid #ef4444'
+      : est.fit === 'warn'
+        ? 'background:repeating-linear-gradient(-45deg,#f59e0b 0 2px,transparent 2px 4px);border:1px solid #f59e0b'
+        : 'background:repeating-linear-gradient(-45deg,rgba(255,255,255,.75) 0 2px,transparent 2px 4px);border:1px solid rgba(255,255,255,.5)';
+    const vLeg = [];
+    vLeg.push(`<span><i class="dot" style="background:#10b981"></i>Weights (${fmtGB(est.weightsB)})</span>`);
+    vLeg.push(`<span><i class="dot" style="background:#3b82f6"></i>Context (${fmtBytes(est.ctxVramB)})</span>`);
+    if (est.vramCacheB > 0) vLeg.push(`<span><i class="dot" style="background:#a855f7"></i>Cache (${fmtBytes(est.vramCacheB)})</span>`);
+    if (reserveShownB > 0) vLeg.push(`<span><i class="dot" style="${reserveDotStyle}"></i>Game Reserve (${fmtGB(reserveShownB)})</span>`);
+    document.getElementById('vramLegend').innerHTML = vLeg.join('');
+  }
 
-  // Separate RAM bar (hidden on Unified Memory systems like Apple Silicon)
+  // Separate RAM bar (hidden on Unified Memory systems like Apple Silicon; shown for dGPU and CPU mode)
   document.getElementById('ramMeterSection').classList.toggle('hidden', est.unified);
   if (!est.unified) {
-    const rDenom = Math.max(est.ramAvail, est.ramTotalB, 1);
+    const rDenom = Math.max(est.ramAvail || est.ramTotal, est.ramTotalB, 1);
+    document.getElementById('ramTitle').textContent = est.cpuMode
+      ? 'System Memory (RAM — CPU Mode)'
+      : 'System Memory (RAM)';
     document.getElementById('ramLabel').textContent = `${fmtBytes(est.ramTotalB)} / ${fmtGB(est.ramAvail)} free`;
     document.getElementById('ramModelFill').style.width = pctOf(est.ramWeightsB, rDenom);
+    document.getElementById('ramCtxFill').style.width = pctOf(est.ramCtxB, rDenom);
     document.getElementById('ramCacheFill').style.width = pctOf(est.ramCacheOnlyB, rDenom);
 
     const rLeg = [];
-    if (est.ramWeightsB > 0) rLeg.push(`<span><i class="dot" style="background:#10b981"></i>Model (${fmtBytes(est.ramWeightsB)})</span>`);
+    if (est.ramWeightsB > 0) rLeg.push(`<span><i class="dot" style="background:#10b981"></i>${est.cpuMode ? 'Weights' : 'Model'} (${fmtBytes(est.ramWeightsB)})</span>`);
+    if (est.ramCtxB > 0) rLeg.push(`<span><i class="dot" style="background:#3b82f6"></i>Context (${fmtBytes(est.ramCtxB)})</span>`);
     if (est.ramCacheOnlyB > 0) rLeg.push(`<span><i class="dot" style="background:#a855f7"></i>Cache (${fmtBytes(est.ramCacheOnlyB)})</span>`);
     if (!rLeg.length) rLeg.push(`<span>0 MB used</span>`);
     document.getElementById('ramLegend').innerHTML = rLeg.join('');
@@ -1037,9 +1078,17 @@ function recalcEstimates() {
 
   // Plain-English verdict
   const vBox = document.getElementById('verdictBox');
-  if (est.gpuTotal === 0) {
-    vBox.className = 'verdict warn';
-    vBox.textContent = 'No dedicated GPU was detected. This model will run on your CPU and respond more slowly.';
+  if (est.cpuMode) {
+    if (est.fit === 'err') {
+      vBox.className = 'verdict err';
+      vBox.textContent = `CPU mode: needs ${fmtBytes(est.ramTotalB)} of RAM, which exceeds your system RAM (${fmtGB(est.ramTotal)}).`;
+    } else if (est.fit === 'warn') {
+      vBox.className = 'verdict warn';
+      vBox.textContent = `CPU mode: needs ${fmtBytes(est.ramTotalB)} of RAM (currently ${fmtGB(est.ramAvail)} free). Responses will be slower than on GPU.`;
+    } else {
+      vBox.className = 'verdict warn';
+      vBox.textContent = `Running on CPU (${fmtBytes(est.ramTotalB)} RAM) — leaves your GPU 100% free for your game, with slower AI responses.`;
+    }
   } else if (est.fit === 'err') {
     vBox.className = 'verdict err';
     vBox.textContent = `Too large to run alongside your game — needs ${fmtGB(est.modelVram)} for the AI plus ${fmtGB(est.gameReserveB)} for the game (${fmtGB(est.totalVram)} total on a ${fmtGB(est.gpuTotal)} GPU). Pick a smaller model on the left.`;
@@ -1289,12 +1338,14 @@ async function startServer() {
   }
   const mb = parseCacheBudgetMb();
   const effort = document.getElementById('selReasoningEffort').value;
+  const isCpu = selectedDeviceName === 'cpu';
   const cfg = {
     model_path: path,
+    device: selectedDeviceName || '',
     n_ctx: parseInt(document.getElementById('selCtx').value, 10),
     kv_cache_mode: document.getElementById('selMode').value,
-    kv_cache_storage: document.getElementById('selStorage').value,
-    n_gpu_layers: parseInt(document.getElementById('inpGpuLayers').value, 10),
+    kv_cache_storage: isCpu ? 'ram' : document.getElementById('selStorage').value,
+    n_gpu_layers: isCpu ? 0 : parseInt(document.getElementById('inpGpuLayers').value, 10),
     default_enable_thinking: effort !== 'none',
     default_reasoning_effort: effort,
   };

@@ -49,6 +49,20 @@ std::shared_ptr<Model> Model::load(const ModelConfig& config) {
     params.vocab_only = config.vocab_only;
     params.check_tensors = config.check_tensors;
 
+    ggml_backend_dev_t dev_list[2] = {nullptr, nullptr};
+    if (config.device == "cpu" || config.device == "CPU") {
+        params.n_gpu_layers = 0;
+        params.split_mode = LLAMA_SPLIT_MODE_NONE;
+    } else if (!config.device.empty()) {
+        ggml_backend_dev_t dev = ggml_backend_dev_by_name(config.device.c_str());
+        if (!dev) {
+            throw std::invalid_argument("Unknown compute device: " + config.device);
+        }
+        dev_list[0] = dev;
+        params.devices = dev_list;
+        params.split_mode = LLAMA_SPLIT_MODE_NONE;
+    }
+
     llama_model* raw_model = llama_model_load_from_file(config.model_path.c_str(), params);
     if (!raw_model) {
         throw std::runtime_error("Failed to load GGUF model from: " + config.model_path);

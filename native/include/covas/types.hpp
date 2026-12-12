@@ -53,6 +53,7 @@ struct ModelConfig {
     int32_t n_gpu_layers = -1;
     int32_t main_gpu = 0;
     int32_t split_mode = 1; // 0 = none, 1 = layer, 2 = row, 3 = tensor
+    std::string device;     // empty = auto, "cpu" = CPU-only, or ggml device name (e.g. "Vulkan0")
     bool vocab_only = false;
     bool check_tensors = false;
 };
