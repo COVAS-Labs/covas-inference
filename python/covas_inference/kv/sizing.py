@@ -179,14 +179,22 @@ def _read_free_vram_bytes() -> int:
     """Best-effort free GPU VRAM in bytes via native backend introspection."""
     try:
         info = _native.get_backend_info()
-        gpu_free = [
+        dgpu_free = [
             int(d.memory_free)
             for d in info.devices
-            if getattr(d, "type", "").lower() in ("gpu", "igpu")
+            if getattr(d, "type", "").lower() == "gpu"
             and getattr(d, "memory_free", 0) > 0
         ]
-        if gpu_free:
-            return max(gpu_free)
+        if dgpu_free:
+            return max(dgpu_free)
+        igpu_free = [
+            int(d.memory_free)
+            for d in info.devices
+            if getattr(d, "type", "").lower() == "igpu"
+            and getattr(d, "memory_free", 0) > 0
+        ]
+        if igpu_free:
+            return max(igpu_free)
     except Exception:
         pass
     return 0

@@ -63,13 +63,16 @@ uint64_t read_available_ram_bytes() {
 uint64_t read_free_vram_bytes() {
     try {
         const auto info = get_backend_info();
-        uint64_t best = 0;
+        uint64_t best_dgpu = 0;
+        uint64_t best_igpu = 0;
         for (const auto& d : info.devices) {
-            if ((d.type == "gpu" || d.type == "igpu") && d.memory_free > best) {
-                best = d.memory_free;
+            if (d.type == "gpu" && d.memory_free > best_dgpu) {
+                best_dgpu = d.memory_free;
+            } else if (d.type == "igpu" && d.memory_free > best_igpu) {
+                best_igpu = d.memory_free;
             }
         }
-        return best;
+        return best_dgpu > 0 ? best_dgpu : best_igpu;
     } catch (...) {
         return 0;
     }

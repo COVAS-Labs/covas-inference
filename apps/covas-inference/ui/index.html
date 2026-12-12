@@ -702,10 +702,16 @@ function showTab(name) {
 }
 
 function getPrimaryGpu() {
-  const devs = (sysInfo?.backend?.devices || []).filter(d => d.type === 'gpu' || d.type === 'igpu');
-  if (!devs.length) return null;
-  devs.sort((a, b) => (b.memory_total || 0) - (a.memory_total || 0));
-  return devs[0];
+  const all = sysInfo?.backend?.devices || [];
+  const dgpus = all.filter(d => d.type === 'gpu');
+  if (dgpus.length) {
+    dgpus.sort((a, b) => (b.memory_total || 0) - (a.memory_total || 0));
+    return dgpus[0];
+  }
+  const igpus = all.filter(d => d.type === 'igpu');
+  if (!igpus.length) return null;
+  igpus.sort((a, b) => (b.memory_total || 0) - (a.memory_total || 0));
+  return igpus[0];
 }
 
 function isUnifiedMemory() {
