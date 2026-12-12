@@ -40,9 +40,15 @@ set_target_properties(covas_native PROPERTIES
 )
 
 if(APPLE)
-    set_target_properties(covas_native PROPERTIES INSTALL_RPATH "@loader_path")
+    set_target_properties(covas_native PROPERTIES
+        BUILD_RPATH "@loader_path"
+        INSTALL_RPATH "@loader_path"
+    )
 elseif(UNIX)
-    set_target_properties(covas_native PROPERTIES INSTALL_RPATH "$ORIGIN")
+    set_target_properties(covas_native PROPERTIES
+        BUILD_RPATH "$ORIGIN"
+        INSTALL_RPATH "$ORIGIN"
+    )
 endif()
 
 if(COVAS_BUILD_PYTHON)

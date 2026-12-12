@@ -94,6 +94,19 @@ jobs:
           else
             cp build/apps/covas-inference/covas-inference dist/covas-inference/
             find build -maxdepth 4 \( -name "*.so*" -o -name "*.dylib" \) -exec cp -P {} dist/covas-inference/ \;
+            if [ "${{ runner.os }}" = "macOS" ]; then
+              install_name_tool -add_rpath "@executable_path" dist/covas-inference/covas-inference 2>/dev/null || true
+              for lib in dist/covas-inference/*.dylib; do
+                [ -L "$lib" ] && continue
+                install_name_tool -add_rpath "@loader_path" "$lib" 2>/dev/null || true
+                codesign --force --sign - "$lib"
+              done
+              codesign --force --sign - dist/covas-inference/covas-inference
+              # Smoke-test that dyld resolves all @rpath libraries from the packaged folder
+              ./dist/covas-inference/covas-inference --help >/dev/null
+            else
+              ./dist/covas-inference/covas-inference --help >/dev/null
+            fi
             tar -czf "dist/covas-inference-${{ matrix.name }}.tar.gz" -C dist covas-inference
           fi
 

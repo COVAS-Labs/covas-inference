@@ -79,12 +79,13 @@ endif()
 
 if(APPLE)
     set_target_properties(covas-inference PROPERTIES
-        BUILD_RPATH_USE_ORIGIN ON
-        INSTALL_RPATH "@executable_path"
+        BUILD_RPATH "@executable_path;@loader_path"
+        INSTALL_RPATH "@executable_path;@loader_path"
     )
 elseif(UNIX)
     set_target_properties(covas-inference PROPERTIES
         BUILD_RPATH_USE_ORIGIN ON
+        BUILD_RPATH "$ORIGIN"
         INSTALL_RPATH "$ORIGIN"
     )
 endif()
