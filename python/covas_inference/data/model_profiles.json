@@ -7,6 +7,9 @@
       "n_params": 4022468096,
       "n_params_active": 4022468096,
       "weights_bytes": 2491323904,
+      "vram_weights_bytes": 2491323904,
+      "ram_weights_bytes": 319060705,
+      "compute_vram_bytes": 349060465,
       "active_weights_bytes": 2491323904,
       "flops_per_token": 8044936192,
       "n_layer": 36,
@@ -29,7 +32,9 @@
       "recr_checkpoint_bytes": 0,
       "replay_window": null,
       "decay_curve": {},
-      "filename": "Qwen3-4B-Q4_K_M.gguf"
+      "filename": "Qwen3-4B-Q4_K_M.gguf",
+      "hf_repo": "Qwen/Qwen3-4B-GGUF",
+      "url": "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
     },
     "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf": {
       "architecture": "gemma4",
@@ -37,6 +42,9 @@
       "n_params": 11907350576,
       "n_params_active": 11907350576,
       "weights_bytes": 6700531904,
+      "vram_weights_bytes": 6700531904,
+      "ram_weights_bytes": 566231040,
+      "compute_vram_bytes": 602176881,
       "active_weights_bytes": 6700531904,
       "flops_per_token": 23814701152,
       "n_layer": 48,
@@ -59,7 +67,9 @@
       "recr_checkpoint_bytes": 0,
       "replay_window": null,
       "decay_curve": {},
-      "filename": "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf"
+      "filename": "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf",
+      "hf_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
+      "url": "https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF/resolve/main/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf"
     },
     "gemma-4-E2B-it-Q4_K_M.gguf": {
       "architecture": "gemma4",
@@ -67,6 +77,9 @@
       "n_params": 4647450147,
       "n_params_active": 4647450147,
       "weights_bytes": 3090917516,
+      "vram_weights_bytes": 1476112466,
+      "ram_weights_bytes": 1841299456,
+      "compute_vram_bytes": 635205550,
       "active_weights_bytes": 3090917516,
       "flops_per_token": 9294900294,
       "n_layer": 35,
@@ -89,7 +102,9 @@
       "recr_checkpoint_bytes": 0,
       "replay_window": null,
       "decay_curve": {},
-      "filename": "gemma-4-E2B-it-Q4_K_M.gguf"
+      "filename": "gemma-4-E2B-it-Q4_K_M.gguf",
+      "hf_repo": "unsloth/gemma-4-E2B-it-GGUF",
+      "url": "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf"
     },
     "gemma-4-E4B-it-Q4_K_M.gguf": {
       "architecture": "gemma4",
@@ -97,6 +112,9 @@
       "n_params": 7518069290,
       "n_params_active": 7518069290,
       "weights_bytes": 4961343656,
+      "vram_weights_bytes": 3023581348,
+      "ram_weights_bytes": 2315255808,
+      "compute_vram_bytes": 647263355,
       "active_weights_bytes": 4961343656,
       "flops_per_token": 15036138580,
       "n_layer": 42,
@@ -119,7 +137,9 @@
       "recr_checkpoint_bytes": 0,
       "replay_window": null,
       "decay_curve": {},
-      "filename": "gemma-4-E4B-it-Q4_K_M.gguf"
+      "filename": "gemma-4-E4B-it-Q4_K_M.gguf",
+      "hf_repo": "unsloth/gemma-4-E4B-it-GGUF",
+      "url": "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf"
     },
     "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf": {
       "architecture": "gemma4",
@@ -127,6 +147,9 @@
       "n_params": 7518069290,
       "n_params_active": 7518069290,
       "weights_bytes": 5044652200,
+      "vram_weights_bytes": 3459209953,
+      "ram_weights_bytes": 2046820352,
+      "compute_vram_bytes": 647263355,
       "active_weights_bytes": 5044652200,
       "flops_per_token": 15036138580,
       "n_layer": 42,
@@ -149,7 +172,9 @@
       "recr_checkpoint_bytes": 0,
       "replay_window": null,
       "decay_curve": {},
-      "filename": "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf"
+      "filename": "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf",
+      "hf_repo": "unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF",
+      "url": "https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF/resolve/main/NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf"
     },
     "Qwen3.5-9B-UD-Q4_K_XL.gguf": {
       "architecture": "qwen35",
@@ -157,6 +182,9 @@
       "n_params": 8953803264,
       "n_params_active": 8953803264,
       "weights_bytes": 5955127296,
+      "vram_weights_bytes": 5383002522,
+      "ram_weights_bytes": 572124037,
+      "compute_vram_bytes": 567436902,
       "active_weights_bytes": 5955127296,
       "flops_per_token": 17907606528,
       "n_layer": 32,
@@ -186,7 +214,51 @@
         "512": 0.1035,
         "1024": 0.1299
       },
-      "filename": "Qwen3.5-9B-UD-Q4_K_XL.gguf"
+      "filename": "Qwen3.5-9B-UD-Q4_K_XL.gguf",
+      "hf_repo": "unsloth/Qwen3.5-9B-GGUF",
+      "url": "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-UD-Q4_K_XL.gguf"
+    },
+    "Qwen3.5-4B-UD-Q4_K_XL.gguf": {
+      "architecture": "qwen35",
+      "description": "qwen35 4B Q4_K - Medium",
+      "n_params": 4205751296,
+      "n_params_active": 4205751296,
+      "weights_bytes": 2901141504,
+      "vram_weights_bytes": 2901141504,
+      "ram_weights_bytes": 521467331,
+      "compute_vram_bytes": 546465382,
+      "active_weights_bytes": 2901141504,
+      "flops_per_token": 8411502592,
+      "n_layer": 32,
+      "n_embd": 2560,
+      "n_head": 16,
+      "n_head_kv": 4,
+      "n_ctx_train": 262144,
+      "expert_count": 0,
+      "expert_used_count": 0,
+      "is_hybrid": true,
+      "is_recurrent": false,
+      "n_swa": 0,
+      "swa_full": true,
+      "memory_can_shift": true,
+      "recommended_kv_mode": "hybrid_rerope",
+      "type_k": "q8_0",
+      "type_v": "q8_0",
+      "attn_bytes_per_token": 17432.0,
+      "state_header_bytes": 224,
+      "recr_checkpoint_bytes": 52691548,
+      "replay_window": 128,
+      "decay_curve": {
+        "0": 1.0,
+        "64": 0.2668,
+        "128": 0.1003,
+        "256": 0.1268,
+        "512": 0.1022,
+        "1024": 0.1262
+      },
+      "filename": "Qwen3.5-4B-UD-Q4_K_XL.gguf",
+      "hf_repo": "unsloth/Qwen3.5-4B-GGUF",
+      "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-UD-Q4_K_XL.gguf"
     }
   }
 }

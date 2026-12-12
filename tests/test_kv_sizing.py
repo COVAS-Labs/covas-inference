@@ -42,7 +42,7 @@ def test_probe_kv_memory_profile_and_auto_sizing_on_tiny_model(tmp_path: Path) -
 
     rec = recommend_kv_cache_bytes(ctx, storage="ram", profile=prof)
     assert rec.recommended_bytes >= 64 * _MIB
-    assert rec.target_tokens == int(512 * 1.5)
+    assert rec.target_tokens == int(512 * 2.0)
 
     # ServerSettings default (kv_cache_max_bytes=None) triggers auto-sizing
     engine = _build_engine_from_settings(
@@ -154,6 +154,8 @@ def test_shipped_model_profiles_catalog_round_trip() -> None:
         assert prof.weights_bytes > 0
         assert prof.flops_per_token == 2 * prof.n_params_active
         assert prof.attn_bytes_per_token > 0
+        assert raw.get("url", "").startswith("https://huggingface.co/")
+        assert "/resolve/main/" in raw.get("url", "")
         assert prof.to_dict()["architecture"] == prof.architecture
         rec = recommend_kv_cache_bytes(
             None, storage="ram", profile=prof, available_ram_bytes=32 * _GIB

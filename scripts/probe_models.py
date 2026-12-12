@@ -73,6 +73,11 @@ def main() -> int:
     parser.add_argument("--type-k", default="q8_0", help="K cache ggml type (default: q8_0)")
     parser.add_argument("--type-v", default="q8_0", help="V cache ggml type (default: q8_0)")
     parser.add_argument("--n-gpu-layers", type=int, default=-1)
+    parser.add_argument(
+        "--hf-repo",
+        default="",
+        help="Optional Hugging Face repo id (e.g. unsloth/gemma-4-E4B-it-GGUF)",
+    )
     args = parser.parse_args()
 
     _native.init_backend()
@@ -94,6 +99,13 @@ def main() -> int:
             type_v=args.type_v,
             n_gpu_layers=args.n_gpu_layers,
         )
+        prev = catalog["models"].get(path.name, {})
+        hf_repo = args.hf_repo or prev.get("hf_repo", "")
+        if hf_repo:
+            entry["hf_repo"] = hf_repo
+            entry["url"] = f"https://huggingface.co/{hf_repo}/resolve/main/{path.name}"
+        elif "url" in prev:
+            entry["url"] = prev["url"]
         catalog["models"][path.name] = entry
         print(
             f"Probed {path.name}: arch={entry['architecture']} "

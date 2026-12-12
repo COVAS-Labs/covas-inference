@@ -4,6 +4,15 @@ add_library(covas_native SHARED
     src/context.cpp
     src/sampler.cpp
     src/chat.cpp
+    src/sha256.cpp
+    src/prompt.cpp
+    src/kv_sizing.cpp
+    src/kv_rerope.cpp
+    src/kv_hybrid_rerope.cpp
+    src/kv_prefix.cpp
+    src/metrics.cpp
+    src/engine.cpp
+    src/covas_c.cpp
 )
 add_library(covas::native ALIAS covas_native)
 
@@ -13,6 +22,7 @@ target_include_directories(covas_native
         $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_SOURCE_DIR}/third_party/llama.cpp/src
+        ${CMAKE_SOURCE_DIR}/third_party/llama.cpp/vendor
 )
 
 target_link_libraries(covas_native

@@ -394,8 +394,10 @@ def create_app(
         if engine is not None:
             app.state.engine = engine
         elif cfg.model_path is not None:
-            logger.info("Loading GGUF model from %s", cfg.model_path)
-            app.state.engine = _build_engine_from_settings(cfg)
+            from covas_inference.native_adapter import NativeEngineAdapter
+
+            logger.info("Loading GGUF model via native C++ engine from %s", cfg.model_path)
+            app.state.engine = NativeEngineAdapter.from_settings(cfg)
         else:
             app.state.engine = None
 
@@ -409,7 +411,7 @@ def create_app(
 
     app = FastAPI(
         title="covas-inference",
-        version="0.2.0",
+        version="0.3.0",
         description="llama.cpp native inference server with pluggable prompt & KV cache management",
         lifespan=lifespan,
     )
@@ -503,6 +505,16 @@ def create_app(
             },
         )
         return ModelList(data=[card])
+
+    @app.get("/v1/models/profile")
+    async def model_profile(request: Request) -> dict[str, Any]:
+        eng = require_engine(request)
+        if hasattr(eng, "get_profile"):
+            return await eng.get_profile()
+        from covas_inference.kv import probe_kv_memory_profile
+
+        prof = probe_kv_memory_profile(eng.ctx, type_k=cfg.type_k, type_v=cfg.type_v)
+        return prof.to_dict()
 
     @app.post("/v1/chat/completions", response_model=None)
     async def chat_completions(

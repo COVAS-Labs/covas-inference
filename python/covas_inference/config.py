@@ -41,7 +41,7 @@ class ServerSettings(BaseSettings):
     kv_cache_prefix_snapshots: bool = True
 
     kv_cache_max_bytes: int | None = None
-    kv_cache_target_ctx_multiplier: float = 1.5
+    kv_cache_target_ctx_multiplier: float = 2.0
     kv_cache_max_entries: int = 0
     kv_cache_target_ratio: float = 0.95
     kv_cache_recency_weight: float = 1.0

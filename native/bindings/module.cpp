@@ -7,6 +7,7 @@
 #include <nanobind/stl/unique_ptr.h>
 #include <nanobind/stl/vector.h>
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -17,6 +18,7 @@
 #include "covas/backend.hpp"
 #include "covas/chat.hpp"
 #include "covas/context.hpp"
+#include "covas/engine.hpp"
 #include "covas/model.hpp"
 #include "covas/sampler.hpp"
 #include "covas/types.hpp"
@@ -781,4 +783,106 @@ NB_MODULE(_native, m) {
         .def("accept", &Sampler::accept, nb::arg("token"))
         .def("reset", &Sampler::reset)
         .def("clone", &Sampler::clone);
+
+    struct PyCancelToken {
+        std::atomic<bool> flag{false};
+        void trigger() noexcept { flag.store(true, std::memory_order_relaxed); }
+        void reset() noexcept { flag.store(false, std::memory_order_relaxed); }
+        bool is_cancelled() const noexcept { return flag.load(std::memory_order_relaxed); }
+    };
+
+    nb::class_<PyCancelToken>(m, "CancelToken")
+        .def(nb::init<>())
+        .def("trigger", &PyCancelToken::trigger)
+        .def("reset", &PyCancelToken::reset)
+        .def_prop_ro("is_cancelled", &PyCancelToken::is_cancelled);
+
+    nb::class_<NativeEngine>(m, "NativeEngine")
+        .def_static(
+            "from_json",
+            &NativeEngine::from_json,
+            nb::arg("config_json"),
+            nb::call_guard<nb::gil_scoped_release>()
+        )
+        .def(
+            "chat_json",
+            [](NativeEngine& self,
+               const std::string& request_json,
+               nb::object on_delta,
+               nb::object on_event,
+               std::shared_ptr<PyCancelToken> cancel_token) {
+                DeltaCallback dcb;
+                if (!on_delta.is_none()) {
+                    dcb = [on_delta](const std::string& s) {
+                        nb::gil_scoped_acquire gil;
+                        on_delta(s);
+                    };
+                }
+                EventCallback ecb;
+                if (!on_event.is_none()) {
+                    ecb = [on_event](const std::string& s) {
+                        nb::gil_scoped_acquire gil;
+                        on_event(s);
+                    };
+                }
+                const std::atomic<bool>* cflag = cancel_token ? &cancel_token->flag : nullptr;
+                nb::gil_scoped_release release;
+                return self.chat_json(request_json, dcb, ecb, cflag);
+            },
+            nb::arg("request_json"),
+            nb::arg("on_delta") = nb::none(),
+            nb::arg("on_event") = nb::none(),
+            nb::arg("cancel_token") = nullptr
+        )
+        .def(
+            "complete_json",
+            [](NativeEngine& self,
+               const std::string& request_json,
+               nb::object on_delta,
+               nb::object on_event,
+               std::shared_ptr<PyCancelToken> cancel_token) {
+                DeltaCallback dcb;
+                if (!on_delta.is_none()) {
+                    dcb = [on_delta](const std::string& s) {
+                        nb::gil_scoped_acquire gil;
+                        on_delta(s);
+                    };
+                }
+                EventCallback ecb;
+                if (!on_event.is_none()) {
+                    ecb = [on_event](const std::string& s) {
+                        nb::gil_scoped_acquire gil;
+                        on_event(s);
+                    };
+                }
+                const std::atomic<bool>* cflag = cancel_token ? &cancel_token->flag : nullptr;
+                nb::gil_scoped_release release;
+                return self.complete_json(request_json, dcb, ecb, cflag);
+            },
+            nb::arg("request_json"),
+            nb::arg("on_delta") = nb::none(),
+            nb::arg("on_event") = nb::none(),
+            nb::arg("cancel_token") = nullptr
+        )
+        .def_prop_ro("model_id", &NativeEngine::model_id)
+        .def("model_info_json", &NativeEngine::model_info_json)
+        .def("profile_json", &NativeEngine::profile_json)
+        .def("kv_status_json", &NativeEngine::kv_status_json)
+        .def(
+            "kv_clear",
+            &NativeEngine::kv_clear,
+            nb::arg("seq_id") = std::nullopt,
+            nb::arg("task_hash") = "",
+            nb::call_guard<nb::gil_scoped_release>()
+        )
+        .def(
+            "kv_prune_json",
+            &NativeEngine::kv_prune_json,
+            nb::arg("prune_json") = "{}",
+            nb::call_guard<nb::gil_scoped_release>()
+        )
+        .def("metrics_json", &NativeEngine::metrics_json)
+        .def("metrics_reset", &NativeEngine::metrics_reset)
+        .def("tokenize_json", &NativeEngine::tokenize_json, nb::arg("req_json"))
+        .def("detokenize_json", &NativeEngine::detokenize_json, nb::arg("req_json"));
 }

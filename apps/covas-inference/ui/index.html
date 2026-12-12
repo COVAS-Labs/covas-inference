@@ -1,0 +1,1714 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>COVAS Inference</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #131924;
+    --panel2: #192231;
+    --border: #243044;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --accent: #3b82f6;
+    --green: #22c55e;
+    --red: #ef4444;
+    --amber: #f59e0b;
+    --teal: #14b8a6;
+    --violet: #a855f7;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13.5px; line-height: 1.5;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 11px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+    gap: 12px; position: sticky; top: 0; z-index: 10;
+  }
+  .brand { font-weight: 700; font-size: 15px; letter-spacing: 0.01em; display: flex; align-items: center; gap: 10px; }
+  .pill {
+    font-size: 11px; padding: 3px 9px; border-radius: 999px;
+    background: #1f2937; color: var(--muted); font-weight: 600;
+  }
+  .pill.live { background: rgba(34,197,94,.16); color: var(--green); border: 1px solid rgba(34,197,94,.35); }
+  .tabs { display: flex; gap: 6px; }
+  button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 7px 13px; cursor: pointer; font-size: 13px; font-weight: 500;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  button:hover:not(:disabled) { border-color: #445b82; }
+  button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary {
+    background: var(--green); border-color: var(--green); color: #052e16; font-weight: 700;
+  }
+  button.primary:hover:not(:disabled) { background: #34d36a; border-color: #34d36a; }
+  button.accent { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.danger { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.5); color: #fca5a5; }
+  button.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 5px 9px; }
+  button.ghost:hover:not(:disabled) { color: var(--text); background: var(--panel2); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  main { max-width: 1180px; margin: 0 auto; padding: 18px 20px 32px; }
+  .hidden { display: none !important; }
+
+  /* Hardware strip */
+  .hw-strip {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 10px 14px; margin-bottom: 16px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    font-size: 12.5px; color: var(--muted);
+  }
+  .hw-strip b { color: var(--text); font-weight: 600; }
+  .endpoint-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    padding: 3px 8px; font-family: var(--mono); font-size: 11.5px; color: var(--text);
+  }
+
+  /* Two-column setup layout */
+  .setup-grid { display: grid; grid-template-columns: 1.25fr 0.85fr; gap: 16px; align-items: start; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 11px; padding: 16px 18px; margin-bottom: 14px;
+  }
+  .card-hdr {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+    margin-bottom: 12px;
+  }
+  .card h2 {
+    margin: 0; font-size: 15px; font-weight: 700; color: var(--text);
+  }
+  .card .sub { font-size: 12px; color: var(--muted); margin: 2px 0 0; }
+
+  /* Guided model cards */
+  .model-list { display: flex; flex-direction: column; gap: 8px; }
+  .model-card {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    background: var(--panel2); border: 1.5px solid var(--border); border-radius: 9px;
+    padding: 11px 13px; cursor: pointer; transition: border-color 0.15s, background 0.15s;
+  }
+  .model-card:hover { border-color: #3f557a; }
+  .model-card.selected { border-color: var(--accent); background: rgba(59,130,246,.09); }
+  .model-card.too-big { opacity: 0.72; }
+  .model-name { font-weight: 650; font-size: 14px; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .model-desc { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .model-right { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; flex-shrink: 0; }
+  .model-size { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+
+  .badge {
+    font-size: 10.5px; padding: 2px 7px; border-radius: 999px; font-weight: 600;
+    background: #1f2937; color: var(--muted); border: 1px solid var(--border);
+  }
+  .badge.best { background: rgba(59,130,246,.18); color: #93c5fd; border-color: rgba(59,130,246,.45); }
+  .badge.ok { background: rgba(34,197,94,.14); color: var(--green); border-color: rgba(34,197,94,.35); }
+  .badge.warn { background: rgba(245,158,11,.14); color: #fcd34d; border-color: rgba(245,158,11,.4); }
+  .badge.err { background: rgba(239,68,68,.14); color: #fca5a5; border-color: rgba(239,68,68,.4); }
+
+  .custom-row {
+    margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+
+  /* Download progress box */
+  .dl-box {
+    margin-top: 12px; padding: 11px 13px; border-radius: 9px;
+    background: rgba(59,130,246,.08); border: 1px solid rgba(59,130,246,.45);
+  }
+  .dl-bar {
+    height: 9px; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 999px; overflow: hidden; margin: 7px 0;
+  }
+  .dl-fill { height: 100%; background: var(--accent); transition: width 0.25s; }
+
+  /* Right-side summary & memory bars */
+  .verdict {
+    border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; font-size: 12.5px;
+    border: 1px solid var(--border); background: var(--panel2);
+  }
+  .verdict.ok { border-color: rgba(34,197,94,.4); background: rgba(34,197,94,.09); color: #bbf7d0; }
+  .verdict.warn { border-color: rgba(245,158,11,.45); background: rgba(245,158,11,.1); color: #fde68a; }
+  .verdict.err { border-color: rgba(239,68,68,.5); background: rgba(239,68,68,.11); color: #fecaca; }
+
+  .meter-lbl {
+    display: flex; justify-content: space-between; font-size: 12px; color: var(--muted);
+    margin-bottom: 5px;
+  }
+  .meter-lbl strong { color: var(--text); font-family: var(--mono); font-weight: 600; }
+  .bar-wrap {
+    position: relative; height: 16px; background: #232c3b; border: 1px solid var(--border);
+    border-radius: 999px; overflow: hidden; display: flex; margin-bottom: 6px;
+  }
+  .bar-fill-weights { background: #10b981; transition: width 0.25s; border-right: 1px solid rgba(11,14,20,.45); }
+  .bar-fill-ctx { background: #3b82f6; transition: width 0.25s; border-right: 1px solid rgba(11,14,20,.45); }
+  .bar-fill-cache { background: #a855f7; transition: width 0.25s; }
+  .bar-reserve-overlay {
+    position: absolute; top: 0; right: 0; bottom: 0; pointer-events: none;
+    border-left: 1.5px solid rgba(255,255,255,.4);
+    background: repeating-linear-gradient(
+      -45deg,
+      rgba(255,255,255,.22) 0 4px,
+      transparent 4px 8px
+    );
+    transition: width 0.25s, background 0.25s, border-color 0.25s;
+  }
+  .bar-reserve-overlay.warn {
+    border-left-color: rgba(245,158,11,.85);
+    background: repeating-linear-gradient(
+      -45deg,
+      rgba(245,158,11,.55) 0 4px,
+      transparent 4px 8px
+    );
+  }
+  .bar-reserve-overlay.err {
+    border-left-color: rgba(239,68,68,.9);
+    background: repeating-linear-gradient(
+      -45deg,
+      rgba(239,68,68,.65) 0 4px,
+      transparent 4px 8px
+    );
+  }
+  .bar-fill-ram-model { background: #10b981; transition: width 0.25s; border-right: 1px solid rgba(11,14,20,.45); }
+  .bar-fill-ram-cache { background: #a855f7; transition: width 0.25s; }
+  .bar-legend {
+    display: flex; flex-wrap: wrap; gap: 10px 14px; font-size: 11px; color: var(--muted); margin-bottom: 12px;
+  }
+
+  .cta-stack { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+  .cta-stack button { width: 100%; padding: 10px 14px; font-size: 13.5px; }
+
+  /* Collapsible advanced settings */
+  details.adv {
+    margin-top: 14px; border-top: 1px solid var(--border); padding-top: 10px;
+  }
+  details.adv summary {
+    cursor: pointer; font-size: 12.5px; color: var(--muted); font-weight: 600;
+    user-select: none; list-style: none; display: flex; align-items: center; justify-content: space-between;
+  }
+  details.adv summary:hover { color: var(--text); }
+  details.adv[open] summary { margin-bottom: 12px; color: var(--text); }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .field { margin-bottom: 8px; }
+  .field label { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
+  .row-inline { display: flex; gap: 8px; align-items: center; }
+  input[type=text], input[type=number], select {
+    width: 100%; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px;
+    font-family: var(--sans); font-size: 12.5px;
+  }
+  input.mono { font-family: var(--mono); font-size: 11.5px; }
+  .preset-row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+  .chip {
+    background: var(--bg); color: var(--muted); border: 1px solid var(--border);
+    border-radius: 5px; padding: 2px 7px; font-size: 11px; font-family: var(--mono);
+    cursor: pointer; line-height: 1.4;
+  }
+  .chip:hover { color: var(--text); border-color: #445b82; }
+  .chip.on { background: rgba(59,130,246,.18); color: #93c5fd; border-color: rgba(59,130,246,.55); }
+
+  /* Runtime monitor */
+  .kpi-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 14px; }
+  .kpi {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 9px; padding: 11px 13px;
+  }
+  .kpi .lbl { font-size: 11px; color: var(--muted); }
+  .kpi .val { font-size: 19px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
+  .kpi .ksub { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }
+
+  .lane {
+    background: var(--bg); border: 1px solid var(--border);
+    border-radius: 9px; padding: 12px 14px;
+  }
+  .lane-head {
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 8px; margin-bottom: 9px;
+  }
+  .lane-title {
+    font-size: 11px; font-weight: 650; text-transform: uppercase;
+    letter-spacing: 0.05em; color: #cbd5e1;
+  }
+  .lane-meta { font-size: 11.5px; font-family: var(--mono); color: var(--muted); }
+  .empty-state {
+    width: 100%; min-height: 40px; display: flex; align-items: center; justify-content: center;
+    color: var(--muted); font-size: 12px; border: 1px dashed var(--border);
+    border-radius: 7px; padding: 8px;
+  }
+
+  .req-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 4px 2px; min-height: 36px; }
+  .rblk {
+    position: relative; flex-shrink: 0; width: 20px; height: 20px; border-radius: 3px;
+    border: 1px solid var(--border); background: #171b24; cursor: default;
+    transition: border-color 180ms ease, background-color 180ms ease, transform 180ms ease, box-shadow 180ms ease;
+    animation: blkPop 200ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  }
+  .rblk:hover { transform: scale(1.22); z-index: 5; }
+  .rblk.hit { background: rgba(34,197,94,.72); border-color: #4ade80; }
+  .rblk.miss { background: rgba(239,68,68,.72); border-color: #f87171; }
+  .rblk.pp-active {
+    background: rgba(59,130,246,.88); border-color: #93c5fd;
+    box-shadow: 0 0 8px rgba(59,130,246,.7); transform: scale(1.1);
+  }
+  .rblk.pp-done { background: rgba(59,130,246,.78); border-color: #60a5fa; }
+  .rblk.admitted {
+    background: rgba(168,85,247,.84); border-color: #d8b4fe;
+    box-shadow: 0 0 8px rgba(168,85,247,.55);
+  }
+  .rblk.tg {
+    background: rgba(20,184,166,.78); border-color: #5eead4;
+    animation: blkPop 180ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  }
+  .rblk.tg.live {
+    background: #2dd4bf; border-color: #ccfbf1;
+    box-shadow: 0 0 9px rgba(45,212,191,.75); transform: scale(1.08);
+  }
+
+  .tg-subrow { margin-top: 9px; padding-top: 9px; border-top: 1px solid rgba(255,255,255,.06); }
+  .tg-subrow-head {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 5px; font-size: 11px; font-family: var(--mono); color: var(--muted);
+  }
+  .tg-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-height: 24px; padding: 2px; }
+
+  .flow-bridge {
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 8px; padding: 10px 4px;
+  }
+  .flow-tag {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px;
+    border-radius: 999px; font-family: var(--mono); font-size: 11px;
+    border: 1px solid var(--border); background: var(--panel2); color: var(--muted);
+    transition: all 200ms ease;
+  }
+  .flow-tag.hit-on { background: rgba(34,197,94,.14); border-color: rgba(34,197,94,.5); color: #86efac; }
+  .flow-tag.write-on { background: rgba(168,85,247,.18); border-color: rgba(168,85,247,.6); color: #d8b4fe; }
+  .flow-tag.evict-on { background: rgba(239,68,68,.16); border-color: rgba(239,68,68,.55); color: #fca5a5; }
+
+  .cache-grid {
+    display: flex; flex-wrap: wrap; align-content: flex-start; gap: 4px;
+    min-height: 44px; max-height: 240px; overflow-y: auto; padding: 4px 2px;
+  }
+  .cblk {
+    position: relative; width: 18px; height: 18px; border-radius: 3px;
+    border: 1px solid #333c4f; background: #1e2533; cursor: default;
+    transition: background-color 200ms ease, border-color 200ms ease, transform 200ms ease, opacity 260ms ease, box-shadow 200ms ease;
+  }
+  .cblk:hover { transform: scale(1.25); z-index: 5; }
+  .cblk.pinned::after {
+    content: ""; position: absolute; top: 2px; right: 2px; width: 4px; height: 4px;
+    border-radius: 50%; background: rgba(248,250,252,.85);
+  }
+  .cblk.hit { background: rgba(34,197,94,.78); border-color: #4ade80; box-shadow: 0 0 7px rgba(34,197,94,.45); }
+  .cblk.new-admit {
+    background: rgba(168,85,247,.84); border-color: #d8b4fe;
+    box-shadow: 0 0 9px rgba(168,85,247,.55); animation: blkPop 300ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  }
+  .cblk.evicting {
+    background: rgba(239,68,68,.85); border-color: #fca5a5;
+    box-shadow: 0 0 9px rgba(239,68,68,.55); animation: evictShake 300ms ease;
+  }
+  .cblk.evict-out { opacity: 0; transform: scale(0.4); }
+
+  .cache-bar-wrap { margin-top: 10px; display: flex; align-items: center; gap: 10px; font-size: 11px; font-family: var(--mono); color: var(--muted); }
+  .cache-bar { flex: 1; height: 8px; background: var(--panel2); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; display: flex; }
+  .cache-bar > div { height: 100%; transition: width 260ms ease; }
+
+  .stage-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+    border-radius: 999px; font-family: var(--mono); font-size: 11px;
+    border: 1px solid var(--border); background: var(--panel2); color: var(--muted);
+  }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11.5px; color: var(--muted); margin-top: 10px; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  .log-box {
+    max-height: 170px; overflow-y: auto; font-family: var(--mono); font-size: 11px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px;
+    color: var(--muted); margin-top: 8px;
+  }
+
+  #tooltip {
+    position: fixed; z-index: 9999; display: none; pointer-events: none;
+    background: #0f172a; border: 1px solid #334155; border-radius: 8px;
+    padding: 8px 10px; min-width: 190px; box-shadow: 0 8px 24px rgba(0,0,0,.55);
+    font-size: 11.5px;
+  }
+  .tt-title { font-weight: 700; color: var(--text); margin-bottom: 5px; font-family: var(--mono); }
+  .tt-row { display: flex; justify-content: space-between; gap: 14px; color: var(--muted); font-family: var(--mono); font-size: 11px; }
+  .tt-row b { color: var(--text); font-weight: 600; }
+
+  @keyframes blkPop { from { opacity: 0; transform: scale(0.55); } to { opacity: 1; transform: scale(1); } }
+  @keyframes evictShake { 0%,100% { transform: translateX(0); } 25% { transform: translateX(-2px); } 75% { transform: translateX(2px); } }
+
+  /* File browser modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,.7); z-index: 50;
+    display: flex; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal {
+    width: 100%; max-width: 700px; max-height: 82vh; display: flex; flex-direction: column;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 11px; padding: 16px 18px;
+  }
+  .fs-list {
+    flex: 1; overflow-y: auto; border: 1px solid var(--border); border-radius: 7px;
+    background: var(--bg); margin-top: 8px; min-height: 220px; max-height: 400px;
+  }
+  .fs-row {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 8px 11px; border-bottom: 1px solid rgba(36,48,68,.55);
+    cursor: pointer; font-size: 12.5px;
+  }
+  .fs-row:hover { background: var(--panel2); }
+  .fs-row.dir { color: #93c5fd; }
+  .fs-row.file { color: #86efac; font-family: var(--mono); font-size: 12px; }
+
+  @media (max-width: 900px) {
+    .setup-grid { grid-template-columns: 1fr; }
+    .kpi-row { grid-template-columns: repeat(2, 1fr); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    COVAS Inference
+    <span id="statusPill" class="pill">Offline</span>
+  </div>
+  <div class="tabs">
+    <button id="tabConfig" class="active" onclick="showTab('config')">Setup</button>
+    <button id="tabRuntime" onclick="showTab('runtime')">Live Monitor</button>
+  </div>
+  <div class="row-inline">
+    <button id="btnStopTop" class="danger hidden" onclick="stopServer()">Stop Server</button>
+  </div>
+</header>
+
+<main>
+  <!-- Compact hardware & API summary -->
+  <div id="hwStrip" class="hw-strip">Detecting your graphics card and memory…</div>
+
+  <!-- SETUP VIEW -->
+  <section id="viewConfig">
+    <div class="setup-grid">
+      <!-- Left: Guided model selection -->
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2>1. Choose an AI Model</h2>
+            <div class="sub">Models are ranked for your hardware. Pick one to download or use right away.</div>
+          </div>
+        </div>
+
+        <div id="catalogList" class="model-list"></div>
+
+        <div id="dlBox" class="dl-box hidden">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong id="dlTitle" style="font-size:13px"></strong>
+            <div class="row-inline">
+              <span id="dlStats" style="font-family:var(--mono);font-size:11.5px;color:var(--muted)"></span>
+              <button id="btnCancelDl" class="danger" onclick="cancelDownload()">Cancel</button>
+            </div>
+          </div>
+          <div class="dl-bar"><div id="dlFill" class="dl-fill" style="width:0%"></div></div>
+          <div id="dlErr" style="font-size:12px;color:#fca5a5;margin-top:4px" class="hidden"></div>
+        </div>
+
+        <div class="custom-row">
+          <div>
+            <div style="font-weight:600;font-size:12.5px">Have your own GGUF model file?</div>
+            <div id="customFileHint" style="font-size:11.5px;color:var(--muted)">Choose any local .gguf file on your computer.</div>
+          </div>
+          <button onclick="openFileBrowser()">Choose Local File…</button>
+        </div>
+      </div>
+
+      <!-- Right: Selected model fit & start -->
+      <div class="card">
+        <div class="card-hdr">
+          <div>
+            <h2 id="selTitle">2. Ready to Launch</h2>
+            <div id="selSubtitle" class="sub">Select a model on the left to check compatibility.</div>
+          </div>
+        </div>
+
+        <div id="verdictBox" class="verdict">Checking hardware compatibility…</div>
+
+        <div class="meter-lbl">
+          <span>Graphics Card Memory (VRAM)</span>
+          <strong id="vramLabel">—</strong>
+        </div>
+        <div class="bar-wrap">
+          <div id="vramWeightsFill" class="bar-fill-weights" style="width:0%"></div>
+          <div id="vramCtxFill" class="bar-fill-ctx" style="width:0%"></div>
+          <div id="vramCacheFill" class="bar-fill-cache" style="width:0%"></div>
+          <div id="vramReserveOverlay" class="bar-reserve-overlay" style="width:0%"></div>
+        </div>
+        <div id="vramLegend" class="bar-legend"></div>
+
+        <div class="meter-lbl">
+          <span>System Memory (RAM)</span>
+          <strong id="ramLabel">—</strong>
+        </div>
+        <div class="bar-wrap">
+          <div id="ramModelFill" class="bar-fill-ram-model" style="width:0%"></div>
+          <div id="ramCacheFill" class="bar-fill-ram-cache" style="width:0%"></div>
+        </div>
+        <div id="ramLegend" class="bar-legend"></div>
+
+        <div id="cfgError" class="verdict err hidden"></div>
+
+        <div class="cta-stack">
+          <button id="btnPrimaryAction" class="primary" onclick="onPrimaryAction()">Start Server</button>
+        </div>
+
+        <details class="adv">
+          <summary>Advanced Settings <span>▾</span></summary>
+          <div class="field">
+            <label>Model File Path</label>
+            <input id="inpModelPath" class="mono" type="text" placeholder="Selected automatically from catalog or Browse" onchange="onManualPathChange()" />
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label>Context Size (tokens)</label>
+              <input id="selCtx" type="number" min="512" step="512" value="16384" oninput="syncPresetChips();recalcEstimates()" />
+              <div class="preset-row" id="ctxChips">
+                <button type="button" class="chip" data-val="4096" onclick="setCtx(4096)">4k</button>
+                <button type="button" class="chip" data-val="8192" onclick="setCtx(8192)">8k</button>
+                <button type="button" class="chip on" data-val="16384" onclick="setCtx(16384)">16k</button>
+                <button type="button" class="chip" data-val="32768" onclick="setCtx(32768)">32k</button>
+                <button type="button" class="chip" data-val="65536" onclick="setCtx(65536)">64k</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>Prompt Cache Location</label>
+              <select id="selStorage" onchange="recalcEstimates()">
+                <option value="ram" selected>System RAM (Recommended)</option>
+                <option value="vram">Graphics Card VRAM</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Cache Size (MB)</label>
+              <input id="inpCacheMb" type="text" value="auto" placeholder="auto (2× context)" oninput="syncPresetChips();recalcEstimates()" />
+              <div class="preset-row" id="cacheChips">
+                <button type="button" class="chip on" data-val="auto" onclick="setCache('auto')">auto</button>
+                <button type="button" class="chip" data-val="0" onclick="setCache('0')">off</button>
+                <button type="button" class="chip" data-val="256" onclick="setCache('256')">256</button>
+                <button type="button" class="chip" data-val="512" onclick="setCache('512')">512</button>
+                <button type="button" class="chip" data-val="1024" onclick="setCache('1024')">1024</button>
+                <button type="button" class="chip" data-val="2048" onclick="setCache('2048')">2048</button>
+                <button type="button" class="chip" data-val="4096" onclick="setCache('4096')">4096</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>Default Reasoning Effort</label>
+              <select id="selReasoningEffort">
+                <option value="none" selected>None (Fastest)</option>
+                <option value="minimal">Minimal</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>GPU Layers (-1 = Full GPU)</label>
+              <input id="inpGpuLayers" type="number" value="-1" oninput="recalcEstimates()" />
+            </div>
+            <div class="field">
+              <label>VRAM Reserved for Game (GB)</label>
+              <input id="inpGameVramGb" type="number" min="0" max="24" step="0.5" value="7" oninput="onGameReserveChange()" />
+            </div>
+            <div class="field">
+              <label>Caching Strategy</label>
+              <select id="selMode" onchange="recalcEstimates()">
+                <option value="auto" selected>Automatic (Recommended)</option>
+                <option value="rerope">Re-RoPE</option>
+                <option value="prefix">Prefix Only</option>
+              </select>
+            </div>
+          </div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- LIVE MONITOR VIEW -->
+  <section id="viewRuntime" class="hidden">
+    <div class="kpi-row">
+      <div class="kpi"><div class="lbl">Requests</div><div class="val" id="kReq">0</div><div class="ksub" id="kReqSub">0 completed</div></div>
+      <div class="kpi"><div class="lbl">Cache Reuse</div><div class="val" id="kHit">0.0%</div><div class="ksub" id="kHitSub">0 / 0 tok</div></div>
+      <div class="kpi"><div class="lbl">Response Delay</div><div class="val" id="kTtfb">—</div><div class="ksub">p50 first token</div></div>
+      <div class="kpi"><div class="lbl">Reply Speed</div><div class="val" id="kTg">—</div><div class="ksub" id="kPpSub">eff PP —</div></div>
+      <div class="kpi"><div class="lbl">Cache Used</div><div class="val" id="kCache">0 MB</div><div class="ksub" id="kCacheSub">0 blocks</div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hdr">
+        <div class="row-inline" style="flex-wrap:wrap">
+          <h2>Live KV Processing</h2>
+          <span class="stage-pill" id="stagePill">Idle</span>
+          <span class="lane-meta" id="activeReqMeta">Waiting for requests…</span>
+        </div>
+        <div class="row-inline">
+          <button onclick="clearCache()">Clear Cache</button>
+          <button onclick="resetMetrics()">Reset Stats</button>
+        </div>
+      </div>
+
+      <!-- Active Request Lane -->
+      <div class="lane">
+        <div class="lane-head">
+          <span class="lane-title">Active Request Chunks</span>
+          <span class="lane-meta" id="reqLaneMeta">Hits: 0 · Misses: 0</span>
+        </div>
+        <div class="req-row" id="reqRow">
+          <div class="empty-state">Ready — send a request to /v1/chat/completions to watch live chunk matching, prefill sweep, and token generation.</div>
+        </div>
+        <div class="tg-subrow">
+          <div class="tg-subrow-head">
+            <span>Token Generation</span>
+            <span id="tgLaneMeta">Waiting for first token…</span>
+          </div>
+          <div class="tg-row" id="tgRow"></div>
+        </div>
+      </div>
+
+      <!-- Flow Bridge -->
+      <div class="flow-bridge">
+        <span class="flow-tag" id="flowHit">↑ 0 cache hits</span>
+        <span class="flow-tag" id="flowWrite">↓ +0 chunks written</span>
+        <span class="flow-tag" id="flowEvict">✕ 0 blocks evicted</span>
+      </div>
+
+      <!-- KV Cache Grid -->
+      <div class="lane">
+        <div class="lane-head">
+          <span class="lane-title">Prompt Cache Grid (Oldest → Newest)</span>
+          <span class="lane-meta" id="cacheLaneMeta">0 blocks · 0 MB</span>
+        </div>
+        <div class="cache-grid" id="cacheGrid">
+          <div class="empty-state">Prompt cache is currently empty.</div>
+        </div>
+        <div class="cache-bar-wrap">
+          <span>Capacity</span>
+          <div class="cache-bar">
+            <div id="cbarHit" style="width:0%;background:var(--green)"></div>
+            <div id="cbarIdle" style="width:0%;background:#475569"></div>
+            <div id="cbarNew" style="width:0%;background:var(--violet)"></div>
+          </div>
+          <span id="cbarPct">0.0%</span>
+        </div>
+      </div>
+
+      <div class="legend">
+        <span><i class="dot" style="background:var(--green)"></i>Cache Hit</span>
+        <span><i class="dot" style="background:var(--red)"></i>Cache Miss / Evicting</span>
+        <span><i class="dot" style="background:var(--accent)"></i>Prefill (L→R) / Not Cached</span>
+        <span><i class="dot" style="background:var(--violet)"></i>Saved to Cache</span>
+        <span><i class="dot" style="background:var(--teal)"></i>Token Generation</span>
+      </div>
+    </div>
+
+    <details class="card" style="padding:12px 16px">
+      <summary style="cursor:pointer;font-weight:600;color:var(--muted);font-size:12.5px">Technical Event Log</summary>
+      <div id="logBox" class="log-box"></div>
+    </details>
+  </section>
+</main>
+<div id="tooltip"></div>
+
+<!-- LOCAL GGUF FILE BROWSER MODAL -->
+<div id="fsModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeFileBrowser()">
+  <div class="modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <h2 style="margin:0;font-size:15px">Choose a Local Model File (.gguf)</h2>
+      <button onclick="closeFileBrowser()">Close</button>
+    </div>
+    <div id="fsShortcuts" class="row-inline" style="flex-wrap:wrap;margin-bottom:8px"></div>
+    <div class="row-inline">
+      <button id="fsUpBtn" onclick="browseDir(fsState.parent_dir)">Up</button>
+      <input id="fsDirInput" class="mono" type="text" readonly />
+    </div>
+    <div id="fsList" class="fs-list"></div>
+  </div>
+</div>
+
+<script>
+const MODEL_PRESENTATION = {
+  'gemma-4-E2B-it-Q4_K_M.gguf': {
+    title: 'Gemma 4 E2B',
+    tagline: 'Ultra-fast & lightweight · Ideal for 4–6 GB GPUs or maximum FPS in-game',
+    tier: 1,
+  },
+  'Qwen3-4B-Q4_K_M.gguf': {
+    title: 'Qwen 3 4B',
+    tagline: 'Compact all-rounder · Solid tool calling with low download size',
+    tier: 2,
+  },
+  'Qwen3.5-4B-UD-Q4_K_XL.gguf': {
+    title: 'Qwen 3.5 4B',
+    tagline: 'Fast & sharp 4B model · Strong tool calling for 6 GB+ GPUs',
+    tier: 3,
+  },
+  'gemma-4-E4B-it-Q4_K_M.gguf': {
+    title: 'Gemma 4 E4B',
+    tagline: 'Great balance of speed, personality, and low GPU memory (6–8 GB+)',
+    tier: 4,
+  },
+  'NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf': {
+    title: 'Nemotron 3.5 Bolt E4B',
+    tagline: 'Fast 4B-class model tuned for crisp instruction following (6–8 GB+)',
+    tier: 5,
+  },
+  'Qwen3.5-9B-UD-Q4_K_XL.gguf': {
+    title: 'Qwen 3.5 9B',
+    tagline: 'High intelligence & tool accuracy · Best overall pick for 8–12 GB GPUs',
+    tier: 6,
+  },
+  'gemma-4-12B-it-qat-UD-Q4_K_XL.gguf': {
+    title: 'Gemma 4 12B',
+    tagline: 'Highest conversational quality · Needs a 12 GB+ GPU',
+    tier: 7,
+  },
+};
+
+let sysInfo = null;
+let serverStatus = null;
+let catalog = {};
+let localModels = { models_dir: '', files: [], by_filename: {} };
+let selectedCatalogKey = '';
+let activeProfile = null;
+let dlPollTimer = null;
+let dlState = { status: 'idle' };
+let fsState = { current_dir: '', parent_dir: '', shortcuts: [], entries: [] };
+let logEs = null;
+let metricsEs = null;
+let reqHistory = [];
+let activeReq = null;
+
+const GiB = 1024 ** 3;
+const MiB = 1024 ** 2;
+
+function showTab(name) {
+  document.getElementById('viewConfig').classList.toggle('hidden', name !== 'config');
+  document.getElementById('viewRuntime').classList.toggle('hidden', name !== 'runtime');
+  document.getElementById('tabConfig').classList.toggle('active', name === 'config');
+  document.getElementById('tabRuntime').classList.toggle('active', name === 'runtime');
+}
+
+function getPrimaryGpu() {
+  const devs = (sysInfo?.backend?.devices || []).filter(d => d.type === 'gpu' || d.type === 'igpu');
+  if (!devs.length) return null;
+  devs.sort((a, b) => (b.memory_total || 0) - (a.memory_total || 0));
+  return devs[0];
+}
+
+function fmtGB(b) { return `${(b / GiB).toFixed(1)} GB`; }
+function fmtBytes(b) {
+  if (!b || b <= 0) return '0 B';
+  if (b >= GiB) return `${(b / GiB).toFixed(2)} GB`;
+  if (b >= MiB) return `${(b / MiB).toFixed(0)} MB`;
+  return `${(b / 1024).toFixed(0)} KB`;
+}
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function getGameReserveBytes() {
+  const el = document.getElementById('inpGameVramGb');
+  const gb = el ? parseFloat(el.value) : 7;
+  return Math.max(0, isNaN(gb) ? 7 : gb) * GiB;
+}
+
+function onGameReserveChange() {
+  renderCatalog();
+  recalcEstimates();
+}
+
+function setCtx(v) {
+  document.getElementById('selCtx').value = String(v);
+  syncPresetChips();
+  recalcEstimates();
+}
+
+function setCache(v) {
+  document.getElementById('inpCacheMb').value = String(v);
+  syncPresetChips();
+  recalcEstimates();
+}
+
+function syncPresetChips() {
+  const ctxVal = (document.getElementById('selCtx')?.value || '').trim();
+  document.querySelectorAll('#ctxChips .chip').forEach(b => {
+    b.classList.toggle('on', b.dataset.val === ctxVal);
+  });
+  const cacheVal = (document.getElementById('inpCacheMb')?.value || '').trim().toLowerCase() || 'auto';
+  document.querySelectorAll('#cacheChips .chip').forEach(b => {
+    b.classList.toggle('on', b.dataset.val === cacheVal);
+  });
+}
+
+function parseCacheBudgetMb() {
+  const raw = (document.getElementById('inpCacheMb')?.value || '').trim().toLowerCase();
+  if (!raw || raw === 'auto') return null;
+  const v = parseFloat(raw);
+  return (!isNaN(v) && v >= 0) ? v : null;
+}
+
+function estimateMemory(p, opts = {}) {
+  const nCtx = opts.nCtx ?? (parseInt(document.getElementById('selCtx').value, 10) || 16384);
+  const storage = opts.storage ?? document.getElementById('selStorage').value;
+  const manualMb = opts.manualMb !== undefined ? opts.manualMb : parseCacheBudgetMb();
+  const gameReserveB = opts.gameReserveB ?? getGameReserveBytes();
+
+  const weightsB = p.vram_weights_bytes ?? p.weights_bytes ?? 0;
+  const ramWeightsB = p.ram_weights_bytes ?? 0;
+  const attnBpt = p.attn_bytes_per_token || 0;
+  const recrCkpt = p.recr_checkpoint_bytes || 0;
+  const activeKvB = nCtx * attnBpt;
+  const activeRecrB = recrCkpt * 2;
+  const scratchB = p.compute_vram_bytes ?? (500 * MiB);
+
+  const autoTargetTok = Math.round(nCtx * 2.0);
+  const autoCacheB = Math.max(64 * MiB, autoTargetTok * attnBpt + recrCkpt * 24);
+  const cacheB = (manualMb !== null && !isNaN(manualMb) && manualMb >= 0) ? manualMb * MiB : autoCacheB;
+
+  const vramCacheB = storage === 'vram' ? cacheB : 0;
+  const ramCacheOnlyB = storage === 'ram' ? cacheB : 0;
+  const ramTotalB = ramWeightsB + ramCacheOnlyB;
+  const ctxVramB = activeKvB + activeRecrB + scratchB;
+  const modelVram = weightsB + ctxVramB + vramCacheB;
+  const totalVram = modelVram + gameReserveB;
+
+  const gpu = getPrimaryGpu();
+  const gpuTotal = gpu ? gpu.memory_total : 0;
+  const ramAvail = sysInfo?.ram_available_bytes || (16 * GiB);
+  const freeForGame = Math.max(0, gpuTotal - modelVram);
+
+  let fit = 'ok'; // ok | warn | err
+  if (gpuTotal > 0) {
+    if (totalVram <= gpuTotal) {
+      fit = 'ok';
+    } else if (modelVram < gpuTotal * 0.92 && freeForGame >= Math.max(2.0 * GiB, gameReserveB * 0.55)) {
+      fit = 'warn';
+    } else {
+      fit = 'err';
+    }
+  }
+  return {
+    weightsB,
+    ctxVramB,
+    vramCacheB,
+    modelVram,
+    gameReserveB,
+    totalVram,
+    ramWeightsB,
+    ramCacheOnlyB,
+    ramTotalB,
+    gpuTotal,
+    ramAvail,
+    fit,
+    freeForGame,
+    extraHeadroom: gpuTotal - totalVram,
+  };
+}
+
+function pickRecommendedKey() {
+  const keys = Object.keys(catalog);
+  // Pick the highest-tier model that fits comfortably on the detected GPU (default settings)
+  const fitting = keys
+    .map(k => ({
+      key: k,
+      tier: MODEL_PRESENTATION[k]?.tier ?? 0,
+      est: estimateMemory(catalog[k], { nCtx: 16384, storage: 'ram', manualMb: null }),
+    }))
+    .filter(x => x.est.fit === 'ok');
+  if (fitting.length) {
+    fitting.sort((a, b) => b.tier - a.tier);
+    return fitting[0].key;
+  }
+  // Otherwise smallest weights
+  keys.sort((a, b) => (catalog[a].weights_bytes || 0) - (catalog[b].weights_bytes || 0));
+  return keys[0] || '';
+}
+
+async function init() {
+  const [sysRes, stRes, locRes, dlRes] = await Promise.all([
+    fetch('/api/system'),
+    fetch('/api/status'),
+    fetch('/api/models/local'),
+    fetch('/api/models/download/status'),
+  ]);
+  sysInfo = await sysRes.json();
+  serverStatus = await stRes.json();
+  localModels = await locRes.json();
+  dlState = await dlRes.json();
+  catalog = sysInfo.model_catalog?.models || {};
+
+  renderHardwareStrip();
+
+  // Select downloaded recommended model if available, else recommended model for this hardware
+  const recKey = pickRecommendedKey();
+  const keys = Object.keys(catalog);
+  const firstLocal = keys.find(k => localModels.by_filename?.[k]);
+  const initialKey = (recKey && localModels.by_filename?.[recKey]) ? recKey : (firstLocal || recKey || keys[0] || '');
+  if (initialKey) {
+    selectCatalogModel(initialKey);
+  }
+  renderCatalog();
+  renderDownloadState();
+  if (dlState.status === 'downloading') {
+    startDownloadPolling();
+  }
+  updateRunningUi(serverStatus);
+  if (serverStatus.running) {
+    showTab('runtime');
+    connectStreams();
+  }
+}
+
+function renderHardwareStrip() {
+  const gpu = getPrimaryGpu();
+  const ramTot = fmtGB(sysInfo.ram_total_bytes);
+  const apiUrl = `http://${serverStatus.host}:${serverStatus.port}/v1`;
+  const gpuTxt = gpu
+    ? `<b>${escapeHtml(gpu.description || gpu.name)}</b> (${fmtGB(gpu.memory_total)} VRAM)`
+    : `<b>CPU Mode</b> (no dedicated GPU detected)`;
+  document.getElementById('hwStrip').innerHTML = `
+    <div>Your PC: ${gpuTxt} · <b>${ramTot}</b> RAM</div>
+    <div class="row-inline">
+      <span style="font-size:12px">COVAS:NEXT Endpoint:</span>
+      <span class="endpoint-pill">
+        <span id="apiUrlTxt">${escapeHtml(apiUrl)}</span>
+        <button class="ghost" style="padding:1px 6px;font-size:11px" onclick="copyEndpoint('${escapeHtml(apiUrl)}', this)">Copy</button>
+      </span>
+    </div>
+  `;
+}
+
+function copyEndpoint(url, btn) {
+  navigator.clipboard?.writeText(url).then(() => {
+    const orig = btn.textContent;
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = orig; }, 1200);
+  }).catch(() => {});
+}
+
+function selectCatalogModel(fname) {
+  if (!catalog[fname]) return;
+  selectedCatalogKey = fname;
+  activeProfile = catalog[fname];
+  const loc = localModels.by_filename?.[fname];
+  document.getElementById('inpModelPath').value = loc?.path || '';
+  document.getElementById('customFileHint').textContent = 'Choose any local .gguf file on your computer.';
+  document.getElementById('cfgError').classList.add('hidden');
+  renderCatalog();
+  recalcEstimates();
+}
+
+function renderCatalog() {
+  const el = document.getElementById('catalogList');
+  const entries = Object.entries(catalog).sort(([a], [b]) => {
+    const ta = MODEL_PRESENTATION[a]?.tier ?? 99;
+    const tb = MODEL_PRESENTATION[b]?.tier ?? 99;
+    return ta - tb;
+  });
+
+  if (!entries.length) {
+    el.innerHTML = '<div style="color:var(--muted)">No models in catalog.</div>';
+    return;
+  }
+
+  const isDownloading = dlState.status === 'downloading';
+  el.innerHTML = entries.map(([fname, p]) => {
+    const meta = MODEL_PRESENTATION[fname] || { title: fname.replace(/\.gguf$/i, ''), tagline: p.description || '' };
+    const loc = localModels.by_filename?.[fname];
+    const est = estimateMemory(p);
+    const sel = fname === selectedCatalogKey ? ' selected' : '';
+    const bigCls = est.fit === 'err' ? ' too-big' : '';
+    const isThisDl = isDownloading && dlState.filename === fname;
+
+    let badges = '';
+    if (loc) badges += '<span class="badge ok">Ready</span>';
+    else if (isThisDl) badges += `<span class="badge best">Downloading ${dlState.pct.toFixed(0)}%</span>`;
+
+    if (est.fit === 'err') badges += '<span class="badge err">Needs more VRAM</span>';
+    else if (est.fit === 'warn') badges += '<span class="badge warn">Tight fit</span>';
+
+    return `
+      <div class="model-card${sel}${bigCls}" onclick="selectCatalogModel('${escapeHtml(fname)}')">
+        <div>
+          <div class="model-name">${escapeHtml(meta.title)} ${badges}</div>
+          <div class="model-desc">${escapeHtml(meta.tagline)}</div>
+        </div>
+        <div class="model-right">
+          <span class="model-size">${fmtGB(p.weights_bytes)}</span>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function recalcEstimates() {
+  const p = activeProfile;
+  if (!p) return;
+
+  const est = estimateMemory(p);
+  const meta = MODEL_PRESENTATION[selectedCatalogKey];
+  const displayName = meta ? meta.title : (p.filename || document.getElementById('inpModelPath').value.split(/[\\/]/).pop() || 'Custom Model');
+
+  document.getElementById('selTitle').textContent = displayName;
+  document.getElementById('selSubtitle').textContent = meta
+    ? meta.tagline
+    : `Custom local model · ${(p.weights_bytes / GiB).toFixed(1)} GB`;
+
+  // GPU bar: AI (Weights/Context/Cache) on LHS, empty gray in middle, striped Game Reserve pinned to RHS
+  const vDenom = Math.max(est.gpuTotal || est.modelVram, est.modelVram, 1);
+  const pctOf = (b, d) => `${Math.max(0, Math.min(100, (b / d) * 100)).toFixed(2)}%`;
+  const reserveShownB = est.gpuTotal > 0 ? Math.min(est.gameReserveB, est.gpuTotal) : 0;
+  document.getElementById('vramLabel').textContent = est.gpuTotal > 0
+    ? `${fmtGB(est.modelVram)} AI / ${fmtGB(est.gpuTotal)} GPU`
+    : fmtGB(est.modelVram);
+
+  document.getElementById('vramWeightsFill').style.width = pctOf(est.weightsB, vDenom);
+  document.getElementById('vramCtxFill').style.width = pctOf(est.ctxVramB, vDenom);
+  document.getElementById('vramCacheFill').style.width = pctOf(est.vramCacheB, vDenom);
+  const rOv = document.getElementById('vramReserveOverlay');
+  rOv.style.width = reserveShownB > 0 ? pctOf(reserveShownB, vDenom) : '0%';
+  rOv.className = `bar-reserve-overlay${est.fit === 'err' ? ' err' : est.fit === 'warn' ? ' warn' : ''}`;
+
+  const reserveDotStyle = est.fit === 'err'
+    ? 'background:repeating-linear-gradient(-45deg,#ef4444 0 2px,transparent 2px 4px);border:1px solid #ef4444'
+    : est.fit === 'warn'
+      ? 'background:repeating-linear-gradient(-45deg,#f59e0b 0 2px,transparent 2px 4px);border:1px solid #f59e0b'
+      : 'background:repeating-linear-gradient(-45deg,rgba(255,255,255,.75) 0 2px,transparent 2px 4px);border:1px solid rgba(255,255,255,.5)';
+  const vLeg = [];
+  vLeg.push(`<span><i class="dot" style="background:#10b981"></i>Weights (${fmtGB(est.weightsB)})</span>`);
+  vLeg.push(`<span><i class="dot" style="background:#3b82f6"></i>Context (${fmtBytes(est.ctxVramB)})</span>`);
+  if (est.vramCacheB > 0) vLeg.push(`<span><i class="dot" style="background:#a855f7"></i>Cache (${fmtBytes(est.vramCacheB)})</span>`);
+  if (reserveShownB > 0) vLeg.push(`<span><i class="dot" style="${reserveDotStyle}"></i>Game Reserve (${fmtGB(reserveShownB)})</span>`);
+  document.getElementById('vramLegend').innerHTML = vLeg.join('');
+
+  // RAM bar: Model RAM + Prompt Cache RAM
+  const rDenom = Math.max(est.ramAvail, est.ramTotalB, 1);
+  document.getElementById('ramLabel').textContent = `${fmtBytes(est.ramTotalB)} / ${fmtGB(est.ramAvail)} free`;
+  document.getElementById('ramModelFill').style.width = pctOf(est.ramWeightsB, rDenom);
+  document.getElementById('ramCacheFill').style.width = pctOf(est.ramCacheOnlyB, rDenom);
+
+  const rLeg = [];
+  if (est.ramWeightsB > 0) rLeg.push(`<span><i class="dot" style="background:#10b981"></i>Model (${fmtBytes(est.ramWeightsB)})</span>`);
+  if (est.ramCacheOnlyB > 0) rLeg.push(`<span><i class="dot" style="background:#a855f7"></i>Cache (${fmtBytes(est.ramCacheOnlyB)})</span>`);
+  if (!rLeg.length) rLeg.push(`<span>0 MB used</span>`);
+  document.getElementById('ramLegend').innerHTML = rLeg.join('');
+
+  // Plain-English verdict
+  const vBox = document.getElementById('verdictBox');
+  if (est.gpuTotal === 0) {
+    vBox.className = 'verdict warn';
+    vBox.textContent = 'No dedicated GPU was detected. This model will run on your CPU and respond more slowly.';
+  } else if (est.fit === 'err') {
+    vBox.className = 'verdict err';
+    vBox.textContent = `Too large to run alongside your game — needs ${fmtGB(est.modelVram)} for the AI plus ${fmtGB(est.gameReserveB)} for the game (${fmtGB(est.totalVram)} total on a ${fmtGB(est.gpuTotal)} GPU). Pick a smaller model on the left.`;
+  } else if (est.fit === 'warn') {
+    vBox.className = 'verdict warn';
+    vBox.textContent = `Tight for gaming — leaves about ${fmtGB(est.freeForGame)} of GPU memory for your game (below the ${fmtGB(est.gameReserveB)} target). Consider a smaller model if you see frame drops.`;
+  } else {
+    vBox.className = 'verdict ok';
+    vBox.textContent = `Great fit for your PC — keeps the full ${fmtGB(est.gameReserveB)} reserved for your game with ${fmtGB(est.extraHeadroom)} to spare.`;
+  }
+
+  updatePrimaryActionButton();
+}
+
+function updatePrimaryActionButton() {
+  const btn = document.getElementById('btnPrimaryAction');
+  const path = document.getElementById('inpModelPath').value.trim();
+  const isDownloading = dlState.status === 'downloading';
+  const loc = selectedCatalogKey ? localModels.by_filename?.[selectedCatalogKey] : null;
+  const catEntry = selectedCatalogKey ? catalog[selectedCatalogKey] : null;
+
+  if (isDownloading && dlState.filename === selectedCatalogKey) {
+    btn.textContent = `Downloading… ${(dlState.pct || 0).toFixed(0)}%`;
+    btn.className = 'accent';
+    btn.disabled = true;
+    return;
+  }
+  if (path || loc) {
+    btn.textContent = serverStatus?.running ? 'Switch Model & Restart Server' : 'Start Server';
+    btn.className = 'primary';
+    btn.disabled = false;
+    return;
+  }
+  if (catEntry && catEntry.url) {
+    btn.textContent = `Download ${MODEL_PRESENTATION[selectedCatalogKey]?.title || selectedCatalogKey} (${fmtGB(catEntry.weights_bytes)})`;
+    btn.className = 'accent';
+    btn.disabled = isDownloading;
+    return;
+  }
+  btn.textContent = 'Choose a Model First';
+  btn.className = '';
+  btn.disabled = true;
+}
+
+async function onPrimaryAction() {
+  const path = document.getElementById('inpModelPath').value.trim();
+  const loc = selectedCatalogKey ? localModels.by_filename?.[selectedCatalogKey] : null;
+  if (path || loc) {
+    if (!path && loc) document.getElementById('inpModelPath').value = loc.path;
+    await startServer();
+  } else if (selectedCatalogKey && catalog[selectedCatalogKey]?.url) {
+    await startCatalogDownload(selectedCatalogKey);
+  }
+}
+
+async function startCatalogDownload(fname) {
+  const p = catalog[fname];
+  if (!p || !p.url) return;
+  document.getElementById('cfgError').classList.add('hidden');
+  const res = await fetch('/api/models/download', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ filename: fname, url: p.url, expected_bytes: p.weights_bytes || 0 }),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) {
+    dlState = { status: 'error', filename: fname, error: data.error || 'Download failed to start', pct: 0, downloaded_bytes: 0, total_bytes: 0, speed_bps: 0 };
+    renderDownloadState();
+    return;
+  }
+  dlState = data.download;
+  renderCatalog();
+  renderDownloadState();
+  updatePrimaryActionButton();
+  startDownloadPolling();
+}
+
+async function cancelDownload() {
+  await fetch('/api/models/download/cancel', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+  pollDownloadOnce();
+}
+
+function startDownloadPolling() {
+  if (dlPollTimer) clearInterval(dlPollTimer);
+  dlPollTimer = setInterval(pollDownloadOnce, 450);
+}
+
+async function pollDownloadOnce() {
+  try {
+    const res = await fetch('/api/models/download/status');
+    dlState = await res.json();
+    renderDownloadState();
+    renderCatalog();
+    updatePrimaryActionButton();
+    if (dlState.status !== 'downloading') {
+      if (dlPollTimer) { clearInterval(dlPollTimer); dlPollTimer = null; }
+      if (dlState.status === 'completed') {
+        const locRes = await fetch('/api/models/local');
+        localModels = await locRes.json();
+        if (dlState.filename && catalog[dlState.filename]) {
+          selectCatalogModel(dlState.filename);
+        } else if (dlState.local_path) {
+          document.getElementById('inpModelPath').value = dlState.local_path;
+          updatePrimaryActionButton();
+        }
+      }
+    }
+  } catch (_) {}
+}
+
+function renderDownloadState() {
+  const box = document.getElementById('dlBox');
+  if (!dlState || dlState.status === 'idle' || dlState.status === 'completed') {
+    box.classList.add('hidden');
+    return;
+  }
+  box.classList.remove('hidden');
+  const title = MODEL_PRESENTATION[dlState.filename]?.title || dlState.filename;
+  const verb = dlState.status === 'downloading' ? 'Downloading' : (dlState.status === 'cancelled' ? 'Download paused' : 'Download failed');
+  document.getElementById('dlTitle').textContent = `${verb}: ${title}`;
+  const speedStr = dlState.speed_bps > 0 ? ` · ${(dlState.speed_bps / MiB).toFixed(1)} MB/s` : '';
+  const totStr = dlState.total_bytes > 0 ? ` / ${fmtBytes(dlState.total_bytes)}` : '';
+  document.getElementById('dlStats').textContent = `${fmtBytes(dlState.downloaded_bytes)}${totStr} (${(dlState.pct || 0).toFixed(0)}%)${speedStr}`;
+  document.getElementById('dlFill').style.width = `${Math.min(100, Math.max(0, dlState.pct || 0)).toFixed(1)}%`;
+  document.getElementById('btnCancelDl').classList.toggle('hidden', dlState.status !== 'downloading');
+  const errEl = document.getElementById('dlErr');
+  if (dlState.error && dlState.status === 'error') {
+    errEl.textContent = dlState.error;
+    errEl.classList.remove('hidden');
+  } else {
+    errEl.classList.add('hidden');
+  }
+}
+
+async function openFileBrowser() {
+  document.getElementById('fsModal').classList.remove('hidden');
+  const cur = document.getElementById('inpModelPath').value.trim();
+  let startDir = '';
+  if (cur) {
+    const idx = Math.max(cur.lastIndexOf('/'), cur.lastIndexOf('\\'));
+    if (idx > 0) startDir = cur.slice(0, idx);
+  }
+  await browseDir(startDir);
+}
+
+function closeFileBrowser() {
+  document.getElementById('fsModal').classList.add('hidden');
+}
+
+async function browseDir(dir) {
+  const q = dir ? `?dir=${encodeURIComponent(dir)}` : '';
+  const res = await fetch(`/api/fs/browse${q}`);
+  fsState = await res.json();
+  document.getElementById('fsDirInput').value = fsState.current_dir || '';
+  document.getElementById('fsShortcuts').innerHTML = (fsState.shortcuts || []).map(s =>
+    `<button onclick="browseDir('${escapeHtml(s.path).replace(/\\/g, '\\\\')}')">${escapeHtml(s.label)}</button>`
+  ).join('');
+  const listEl = document.getElementById('fsList');
+  if (!fsState.entries || !fsState.entries.length) {
+    listEl.innerHTML = '<div style="padding:12px;color:var(--muted)">No folders or .gguf model files in this folder.</div>';
+    return;
+  }
+  listEl.innerHTML = fsState.entries.map(e => {
+    const safePath = escapeHtml(e.path).replace(/\\/g, '\\\\');
+    if (e.is_dir) {
+      return `<div class="fs-row dir" onclick="browseDir('${safePath}')"><span>📁 ${escapeHtml(e.name)}</span><span></span></div>`;
+    }
+    return `<div class="fs-row file" onclick="pickGgufFile('${safePath}', '${escapeHtml(e.name)}')"><span>${escapeHtml(e.name)}</span><span style="color:var(--muted)">${fmtBytes(e.size_bytes)}</span></div>`;
+  }).join('');
+}
+
+async function pickGgufFile(fullPath, fname) {
+  document.getElementById('inpModelPath').value = fullPath;
+  document.getElementById('customFileHint').textContent = `Selected: ${fname}`;
+  closeFileBrowser();
+  if (catalog[fname]) {
+    selectedCatalogKey = fname;
+    activeProfile = catalog[fname];
+    renderCatalog();
+    recalcEstimates();
+  } else {
+    selectedCatalogKey = '';
+    renderCatalog();
+    await probeModel(fullPath);
+  }
+}
+
+async function onManualPathChange() {
+  const path = document.getElementById('inpModelPath').value.trim();
+  if (!path) return;
+  const fname = path.split(/[\\/]/).pop();
+  if (catalog[fname]) {
+    selectedCatalogKey = fname;
+    activeProfile = catalog[fname];
+    renderCatalog();
+    recalcEstimates();
+  } else {
+    selectedCatalogKey = '';
+    renderCatalog();
+    await probeModel(path);
+  }
+}
+
+async function probeModel(path) {
+  const errEl = document.getElementById('cfgError');
+  errEl.classList.add('hidden');
+  document.getElementById('verdictBox').className = 'verdict';
+  document.getElementById('verdictBox').textContent = 'Inspecting model file…';
+  try {
+    const res = await fetch('/api/probe', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({model_path: path}) });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not inspect model file');
+    activeProfile = data;
+    recalcEstimates();
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.classList.remove('hidden');
+    updatePrimaryActionButton();
+  }
+}
+
+function updateRunningUi(st) {
+  serverStatus = st;
+  const pill = document.getElementById('statusPill');
+  const stopTop = document.getElementById('btnStopTop');
+  if (st.running) {
+    const pretty = MODEL_PRESENTATION[st.model_id]?.title || st.model_id;
+    pill.textContent = `Running · ${pretty}`;
+    pill.classList.add('live');
+    stopTop.classList.remove('hidden');
+  } else {
+    pill.textContent = 'Offline';
+    pill.classList.remove('live');
+    stopTop.classList.add('hidden');
+  }
+  updatePrimaryActionButton();
+}
+
+async function startServer() {
+  const path = document.getElementById('inpModelPath').value.trim();
+  const errEl = document.getElementById('cfgError');
+  errEl.classList.add('hidden');
+  if (!path) {
+    errEl.textContent = 'Download a model or choose a local .gguf file first.';
+    errEl.classList.remove('hidden');
+    return;
+  }
+  const mb = parseCacheBudgetMb();
+  const effort = document.getElementById('selReasoningEffort').value;
+  const cfg = {
+    model_path: path,
+    n_ctx: parseInt(document.getElementById('selCtx').value, 10),
+    kv_cache_mode: document.getElementById('selMode').value,
+    kv_cache_storage: document.getElementById('selStorage').value,
+    n_gpu_layers: parseInt(document.getElementById('inpGpuLayers').value, 10),
+    default_enable_thinking: effort !== 'none',
+    default_reasoning_effort: effort,
+  };
+  if (mb !== null) cfg.kv_cache_max_mb = mb;
+
+  const btn = document.getElementById('btnPrimaryAction');
+  btn.disabled = true;
+  btn.textContent = 'Loading Model…';
+  try {
+    const res = await fetch('/api/start', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(cfg) });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Failed to start server');
+    const st = await (await fetch('/api/status')).json();
+    updateRunningUi(st);
+    showTab('runtime');
+    connectStreams();
+  } catch (e) {
+    errEl.textContent = e.message;
+    errEl.classList.remove('hidden');
+    updatePrimaryActionButton();
+  }
+}
+
+async function stopServer() {
+  await fetch('/api/stop', { method: 'POST' });
+  if (logEs) { logEs.close(); logEs = null; }
+  if (metricsEs) { metricsEs.close(); metricsEs = null; }
+  const st = await (await fetch('/api/status')).json();
+  updateRunningUi(st);
+  showTab('config');
+}
+
+const TG_TOKENS_PER_BLOCK = 16;
+const EVICT_HOLD_MS = 950;
+let rtMetrics = null;
+let rtReq = null;
+let rtCacheBlocks = [];
+let rtHitIds = new Set();
+let rtNewAdmitIds = new Set();
+let rtEvictingIds = new Set();
+let rtPpRafId = null;
+
+function fmtTok(n) {
+  if (n == null) return '0';
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
+  return String(Math.round(n));
+}
+function fmtMs(v) {
+  if (v == null || v <= 0) return '—';
+  return v >= 1000 ? (v / 1000).toFixed(2) + 's' : Math.round(v) + ' ms';
+}
+function showTooltip(e, title, rows) {
+  const el = document.getElementById('tooltip');
+  let html = `<div class="tt-title">${escapeHtml(title)}</div>`;
+  for (const [k, v] of rows) {
+    html += `<div class="tt-row"><span>${escapeHtml(k)}</span><b>${escapeHtml(String(v))}</b></div>`;
+  }
+  el.innerHTML = html;
+  el.style.display = 'block';
+  moveTooltip(e);
+}
+function moveTooltip(e) {
+  const el = document.getElementById('tooltip');
+  const pad = 12;
+  const r = el.getBoundingClientRect();
+  let x = e.clientX + pad, y = e.clientY + pad;
+  if (x + r.width > window.innerWidth - 8) x = Math.max(8, e.clientX - r.width - pad);
+  if (y + r.height > window.innerHeight - 8) y = Math.max(8, e.clientY - r.height - pad);
+  el.style.left = x + 'px';
+  el.style.top = y + 'px';
+}
+function hideTooltip() { document.getElementById('tooltip').style.display = 'none'; }
+
+function setStage(mode, text) {
+  const p = document.getElementById('stagePill');
+  p.textContent = text;
+  if (mode === 'tg') { p.style.borderColor = 'var(--teal)'; p.style.color = '#5eead4'; }
+  else if (mode === 'pp') { p.style.borderColor = 'var(--accent)'; p.style.color = '#93c5fd'; }
+  else if (mode === 'hit' || mode === 'done') { p.style.borderColor = 'var(--green)'; p.style.color = '#86efac'; }
+  else { p.style.borderColor = 'var(--border)'; p.style.color = 'var(--muted)'; }
+}
+
+function stopPpAnim() {
+  if (rtPpRafId !== null) { cancelAnimationFrame(rtPpRafId); rtPpRafId = null; }
+}
+function startPpAnim() {
+  stopPpAnim();
+  const tick = () => {
+    if (!rtReq || rtReq.ppFinished || rtReq.remainingPp <= 0) { rtPpRafId = null; return; }
+    const elapsedSec = Math.max(0, (performance.now() - rtReq.ppAnchorMs) / 1000);
+    const estTps = rtReq.ppRateTps || rtMetrics?.throughput?.raw_decode_tps || 2000;
+    const maxEst = Math.max(rtReq.ppDoneActual, Math.floor(rtReq.remainingPp * 0.94));
+    const estDone = Math.min(maxEst, Math.floor(rtReq.ppAnchorDone + elapsedSec * estTps));
+    if (estDone > rtReq.ppDone) {
+      rtReq.ppDone = estDone;
+      renderRequestRow();
+    }
+    rtPpRafId = requestAnimationFrame(tick);
+  };
+  rtPpRafId = requestAnimationFrame(tick);
+}
+
+function connectStreams() {
+  if (metricsEs) metricsEs.close();
+  if (logEs) logEs.close();
+  metricsEs = new EventSource('/v1/metrics/stream');
+  metricsEs.addEventListener('metrics', ev => {
+    const m = JSON.parse(ev.data);
+    rtMetrics = m;
+    const reqs = m.requests || {};
+    const tok = m.tokens || {};
+    const lat = m.latency_ms || {};
+    const thr = m.throughput || {};
+    const c = m.cache || {};
+
+    document.getElementById('kReq').textContent = reqs.total ?? m.requests_total ?? 0;
+    document.getElementById('kReqSub').textContent = `${reqs.completed ?? reqs.total ?? 0} completed`;
+    document.getElementById('kHit').textContent = `${(tok.cache_hit_pct ?? 0).toFixed(1)}%`;
+    document.getElementById('kHitSub').textContent = `${fmtTok(tok.cached_total)} / ${fmtTok(tok.prompt_total)} tok`;
+    document.getElementById('kTtfb').textContent = fmtMs(lat.ttfb?.p50 ?? lat.ttfb_p50);
+    document.getElementById('kTg').textContent = thr.generation_tps > 0 ? `${thr.generation_tps.toFixed(1)} t/s` : '—';
+    document.getElementById('kPpSub').textContent = thr.effective_prompt_tps > 0 ? `eff PP ${Math.round(thr.effective_prompt_tps)} t/s` : 'eff PP —';
+    document.getElementById('kCache').textContent = fmtBytes(c.total_bytes || 0);
+    document.getElementById('kCacheSub').textContent = `${(c.blocks || []).length} blocks`;
+
+    // Reconcile cache blocks without clobbering currently-evicting red blocks
+    const incoming = (c.blocks || []).slice().sort((a, b) => (a.insert_order || 0) - (b.insert_order || 0));
+    const incomingIds = new Set(incoming.map(b => b.id));
+    const stillEvicting = rtCacheBlocks.filter(b => rtEvictingIds.has(b.id) && !incomingIds.has(b.id));
+    rtCacheBlocks = [...stillEvicting, ...incoming].sort((a, b) => (a.insert_order || 0) - (b.insert_order || 0));
+    renderCacheGrid();
+  });
+
+  logEs = new EventSource('/v1/logs/stream');
+  logEs.addEventListener('log', ev => {
+    const frame = JSON.parse(ev.data);
+    const e = frame.event;
+    if (!e) return;
+    appendLog(`${e.type}: ${JSON.stringify(e).slice(0, 140)}`);
+    handleRuntimeEvent(e, frame.seq || Date.now());
+  });
+}
+
+function handleRuntimeEvent(e, seq) {
+  const t = e.type;
+  if (t === 'kv_plan') {
+    const remPp = e.remaining_pp || 0;
+    rtReq = {
+      seq,
+      taskTag: e.task_tag || '—',
+      promptTokens: e.prompt_tokens || 0,
+      cachedTokens: e.cached_tokens || 0,
+      remainingPp: remPp,
+      hits: e.hits || 0,
+      misses: e.misses || 0,
+      segments: e.segments || [],
+      ppDone: 0,
+      ppDoneActual: 0,
+      ppAnchorDone: 0,
+      ppAnchorMs: performance.now(),
+      ppRateTps: rtMetrics?.throughput?.raw_decode_tps || 2000,
+      ppFinished: remPp === 0,
+      tgTokens: 0,
+      tgTps: 0,
+      ttftMs: 0,
+      tgFinished: false,
+      admitDone: false,
+      admittedIds: new Set(),
+    };
+    rtNewAdmitIds = new Set();
+    rtHitIds = new Set((e.segments || []).filter(s => s.status === 'hit' && s.id).map(s => s.id));
+
+    const fh = document.getElementById('flowHit');
+    fh.textContent = `↑ ${e.hits || 0} cache hits (${(e.hit_pct ?? 0).toFixed(1)}%)`;
+    fh.className = 'flow-tag ' + ((e.hits || 0) > 0 ? 'hit-on' : '');
+    const fw = document.getElementById('flowWrite');
+    fw.textContent = '↓ waiting for prefill & commit';
+    fw.className = 'flow-tag';
+    const fe = document.getElementById('flowEvict');
+    fe.textContent = '✕ 0 blocks evicted';
+    fe.className = 'flow-tag';
+
+    setStage(remPp > 0 ? 'pp' : 'hit', remPp > 0 ? 'Prefill (PP)' : 'Cache Hit');
+    renderRequestRow();
+    renderCacheGrid();
+    if (remPp > 0) startPpAnim(); else stopPpAnim();
+  } else if (t === 'pp_progress' && rtReq) {
+    const doneTok = e.done_tokens ?? e.decoded_done ?? 0;
+    const totTok = e.total_tokens ?? e.total_to_decode ?? 0;
+    if (totTok > 0) rtReq.remainingPp = totTok;
+    rtReq.ppDoneActual = Math.max(rtReq.ppDoneActual, doneTok);
+    rtReq.ppDone = Math.max(rtReq.ppDone, doneTok);
+    rtReq.ppAnchorDone = rtReq.ppDone;
+    rtReq.ppAnchorMs = performance.now();
+    if (e.tps && e.tps > 0) rtReq.ppRateTps = e.tps;
+    setStage('pp', `Prefill ${Math.round(e.pct || 0)}%`);
+    renderRequestRow();
+  } else if (t === 'pp_done' && rtReq) {
+    stopPpAnim();
+    rtReq.ppDone = rtReq.remainingPp || e.decoded_tokens || 0;
+    rtReq.ppDoneActual = rtReq.ppDone;
+    rtReq.ppFinished = true;
+    setStage('pp', `Prefill Done (${fmtMs(e.total_ms)})`);
+    renderRequestRow();
+  } else if (t === 'tg_first_token' && rtReq) {
+    stopPpAnim();
+    rtReq.ppDone = rtReq.remainingPp;
+    rtReq.ppFinished = true;
+    rtReq.ttftMs = e.ttft_ms || 0;
+    rtReq.tgTokens = Math.max(1, rtReq.tgTokens);
+    setStage('tg', `Generating · TTFT ${fmtMs(e.ttft_ms)}`);
+    renderRequestRow();
+  } else if (t === 'tg_progress' && rtReq) {
+    rtReq.tgTokens = e.completion_tokens ?? e.tokens ?? rtReq.tgTokens;
+    rtReq.tgTps = e.tps || 0;
+    setStage('tg', `Generating · ${rtReq.tgTokens} tok (${rtReq.tgTps.toFixed(1)}/s)`);
+    renderRequestRow();
+  } else if (t === 'tg_done' && rtReq) {
+    rtReq.tgTokens = e.completion_tokens ?? e.tokens ?? rtReq.tgTokens;
+    rtReq.tgTps = e.tps || rtReq.tgTps;
+    rtReq.ttftMs = e.ttft_ms || rtReq.ttftMs;
+    rtReq.tgFinished = true;
+    setStage('done', `Done · ${rtReq.tgTokens} tok (${rtReq.tgTps.toFixed(1)}/s)`);
+    renderRequestRow();
+  } else if (t === 'cache_admit') {
+    const storedItems = e.stored_items || [];
+    const evictedIds = e.evicted_ids || [];
+
+    const fw = document.getElementById('flowWrite');
+    fw.textContent = `↓ +${e.stored_entries || 0} written (+${fmtBytes(e.stored_bytes)})`;
+    fw.className = 'flow-tag ' + ((e.stored_entries || 0) > 0 ? 'write-on' : '');
+    const fe = document.getElementById('flowEvict');
+    fe.textContent = `✕ ${e.evicted_entries || 0} evicted (-${fmtBytes(e.evicted_bytes)})`;
+    fe.className = 'flow-tag ' + ((e.evicted_entries || 0) > 0 ? 'evict-on' : '');
+
+    const evSet = new Set(evictedIds);
+    for (const id of evSet) rtEvictingIds.add(id);
+
+    const existingIds = new Set(rtCacheBlocks.map(b => b.id));
+    rtNewAdmitIds = new Set();
+    for (const item of storedItems) {
+      rtNewAdmitIds.add(item.id);
+      if (!existingIds.has(item.id)) {
+        rtCacheBlocks.push(item);
+        existingIds.add(item.id);
+      }
+    }
+    if (rtReq) {
+      rtReq.admitDone = true;
+      rtReq.admittedIds = new Set(rtNewAdmitIds);
+      renderRequestRow();
+    }
+    rtCacheBlocks.sort((a, b) => (a.insert_order || 0) - (b.insert_order || 0));
+    renderCacheGrid();
+
+    if (evSet.size > 0) {
+      setTimeout(() => {
+        const grid = document.getElementById('cacheGrid');
+        for (const id of evSet) {
+          const node = grid.querySelector(`.cblk[data-block-id="${CSS.escape(id)}"]`);
+          if (node) node.classList.add('evict-out');
+        }
+        setTimeout(() => {
+          for (const id of evSet) rtEvictingIds.delete(id);
+          rtCacheBlocks = rtCacheBlocks.filter(b => !evSet.has(b.id));
+          renderCacheGrid();
+        }, 260);
+      }, EVICT_HOLD_MS);
+    }
+  }
+}
+
+function renderRequestRow() {
+  const elReqRow = document.getElementById('reqRow');
+  const elTgRow = document.getElementById('tgRow');
+  if (!rtReq || !rtReq.segments.length) return;
+
+  document.getElementById('activeReqMeta').textContent =
+    `${fmtTok(rtReq.promptTokens)} prompt` +
+    (rtReq.tgTokens > 0 ? ` + ${rtReq.tgTokens} gen tok` : ' tok') +
+    ` · ${rtReq.segments.length} chunks`;
+
+  const ppPct = rtReq.remainingPp > 0 ? Math.min(100, Math.round((rtReq.ppDone / rtReq.remainingPp) * 100)) : 100;
+  document.getElementById('reqLaneMeta').textContent =
+    `Hits: ${rtReq.hits} · Misses: ${rtReq.misses}` +
+    (rtReq.remainingPp > 0 ? ` · PP ${rtReq.ppDone}/${rtReq.remainingPp} (${ppPct}%)` : '');
+
+  if (elReqRow.dataset.reqSeq !== String(rtReq.seq)) {
+    elReqRow.dataset.reqSeq = String(rtReq.seq);
+    elReqRow.innerHTML = '';
+    for (const seg of rtReq.segments) {
+      const div = document.createElement('div');
+      div.className = 'rblk ' + (seg.status === 'hit' ? 'hit' : 'miss');
+      div.dataset.segIdx = String(seg.index);
+      if (seg.id) div.dataset.blockId = seg.id;
+      div.addEventListener('mouseenter', (ev) => {
+        const ws = seg.status === 'hit' ? 'Already cached'
+          : (rtReq.admitDone ? (rtReq.admittedIds.has(seg.id) ? 'STORED in cache' : 'SKIPPED') : 'Pending');
+        showTooltip(ev, `${seg.name || seg.role} (#${seg.index})`, [
+          ['Status', (seg.status || '').toUpperCase()],
+          ['Cache Write', ws],
+          ['Role', seg.role || '—'],
+          ['Tokens', `${seg.n_tokens} (${seg.start_pos}..${seg.end_pos})`],
+          ['Shift', seg.shift ? `${seg.shift > 0 ? '+' : ''}${seg.shift}` : '0'],
+          ['Reuse', seg.reuse_count ?? 0],
+        ]);
+      });
+      div.addEventListener('mousemove', moveTooltip);
+      div.addEventListener('mouseleave', hideTooltip);
+      elReqRow.appendChild(div);
+    }
+  }
+
+  const missSegs = rtReq.segments.filter(s => s.status !== 'hit');
+  const missCount = missSegs.length;
+  const globalFrac = rtReq.ppFinished ? 1 : (rtReq.remainingPp > 0 ? Math.min(1, Math.max(0, rtReq.ppDone / rtReq.remainingPp)) : 0);
+  const doneMissCount = rtReq.ppFinished ? missCount : Math.floor(globalFrac * missCount);
+  const hasFrontier = !rtReq.ppFinished && globalFrac > 0 && doneMissCount < missCount;
+
+  for (let i = 0; i < missCount; i++) {
+    const seg = missSegs[i];
+    const node = elReqRow.querySelector(`.rblk[data-seg-idx="${seg.index}"]`);
+    if (!node) continue;
+    if (rtReq.admitDone) {
+      node.className = (seg.id && rtReq.admittedIds.has(seg.id)) ? 'rblk admitted' : 'rblk pp-done';
+    } else if (i < doneMissCount) {
+      node.className = 'rblk pp-done';
+    } else if (i === doneMissCount && hasFrontier) {
+      node.className = 'rblk pp-active';
+    } else {
+      node.className = 'rblk miss';
+    }
+  }
+
+  // TG row
+  if (elTgRow.dataset.reqSeq !== String(rtReq.seq)) {
+    elTgRow.dataset.reqSeq = String(rtReq.seq);
+    elTgRow.innerHTML = '';
+  }
+  document.getElementById('tgLaneMeta').textContent = rtReq.tgTokens > 0
+    ? `${rtReq.tgTokens} tok` + (rtReq.tgTps ? ` · ${rtReq.tgTps.toFixed(1)} tok/s` : '') + (rtReq.ttftMs ? ` · TTFT ${fmtMs(rtReq.ttftMs)}` : '')
+    : 'Waiting for first token…';
+
+  const tgCount = rtReq.tgTokens > 0 ? Math.max(1, Math.ceil(rtReq.tgTokens / TG_TOKENS_PER_BLOCK)) : 0;
+  const existingTg = Array.from(elTgRow.querySelectorAll('.rblk.tg'));
+  for (let i = 0; i < tgCount; i++) {
+    const isLast = i === tgCount - 1;
+    let blk = existingTg[i];
+    if (!blk) {
+      blk = document.createElement('div');
+      blk.className = 'rblk tg';
+      elTgRow.appendChild(blk);
+    }
+    blk.classList.toggle('live', isLast && !rtReq.tgFinished);
+  }
+  for (let i = tgCount; i < existingTg.length; i++) existingTg[i].remove();
+}
+
+function renderCacheGrid() {
+  const elGrid = document.getElementById('cacheGrid');
+  const blocks = rtCacheBlocks;
+  const totalBytes = blocks.reduce((a, b) => a + (b.size_bytes || 0), 0);
+  const maxBytes = rtMetrics?.cache?.max_bytes || 0;
+  const pct = maxBytes > 0 ? Math.min(100, (totalBytes / maxBytes) * 100) : 0;
+
+  document.getElementById('cacheLaneMeta').textContent =
+    `${blocks.length} blocks · ${fmtBytes(totalBytes)}` +
+    (maxBytes > 0 ? ` / ${fmtBytes(maxBytes)} (${pct.toFixed(1)}%)` : '');
+
+  const denom = maxBytes > 0 ? maxBytes : Math.max(1, totalBytes);
+  let hitB = 0, newB = 0, idleB = 0;
+  for (const b of blocks) {
+    if (rtEvictingIds.has(b.id)) continue;
+    if (rtHitIds.has(b.id)) hitB += (b.size_bytes || 0);
+    else if (rtNewAdmitIds.has(b.id)) newB += (b.size_bytes || 0);
+    else idleB += (b.size_bytes || 0);
+  }
+  document.getElementById('cbarHit').style.width = Math.min(100, (hitB / denom) * 100).toFixed(2) + '%';
+  document.getElementById('cbarIdle').style.width = Math.min(100, (idleB / denom) * 100).toFixed(2) + '%';
+  document.getElementById('cbarNew').style.width = Math.min(100, (newB / denom) * 100).toFixed(2) + '%';
+  document.getElementById('cbarPct').textContent = maxBytes > 0 ? `${pct.toFixed(1)}%` : `${blocks.length} blks`;
+
+  if (!blocks.length) {
+    elGrid.innerHTML = '<div class="empty-state">Prompt cache is currently empty.</div>';
+    return;
+  }
+  const emptyNode = elGrid.querySelector('.empty-state');
+  if (emptyNode) emptyNode.remove();
+
+  const existingMap = new Map();
+  for (const child of elGrid.children) {
+    if (child.dataset && child.dataset.blockId) existingMap.set(child.dataset.blockId, child);
+  }
+
+  const activeIds = new Set();
+  for (const b of blocks) {
+    activeIds.add(b.id);
+    let node = existingMap.get(b.id);
+    if (!node) {
+      node = document.createElement('div');
+      node.dataset.blockId = b.id;
+      node.addEventListener('mouseenter', (ev) => {
+        showTooltip(ev, `${b.pinned ? '📌 ' : ''}${b.name || b.role || 'block'}`, [
+          ['Insert Order', `#${b.insert_order ?? 0}`],
+          ['Role', b.role || '—'],
+          ['Tokens', b.n_tokens ?? 0],
+          ['Size', fmtBytes(b.size_bytes)],
+          ['Reuse Count', b.reuse_count ?? 0],
+          ['Pinned', b.pinned ? 'yes' : 'no'],
+        ]);
+      });
+      node.addEventListener('mousemove', moveTooltip);
+      node.addEventListener('mouseleave', hideTooltip);
+    }
+    const cls = ['cblk'];
+    if (b.pinned) cls.push('pinned');
+    if (rtEvictingIds.has(b.id)) cls.push('evicting');
+    else if (rtHitIds.has(b.id)) cls.push('hit');
+    else if (rtNewAdmitIds.has(b.id)) cls.push('new-admit');
+    node.className = cls.join(' ');
+    elGrid.appendChild(node);
+  }
+  for (const [id, node] of existingMap.entries()) {
+    if (!activeIds.has(id)) node.remove();
+  }
+}
+
+function appendLog(line) {
+  const box = document.getElementById('logBox');
+  const d = document.createElement('div');
+  d.textContent = line;
+  box.appendChild(d);
+  while (box.children.length > 80) box.removeChild(box.firstChild);
+  box.scrollTop = box.scrollHeight;
+}
+
+async function clearCache() {
+  await fetch('/v1/kv/clear', { method: 'POST', body: '{}' });
+  rtCacheBlocks = []; rtHitIds.clear(); rtNewAdmitIds.clear(); rtEvictingIds.clear();
+  renderCacheGrid();
+}
+async function resetMetrics() { await fetch('/v1/metrics/reset', { method: 'POST' }); }
+
+init();
+</script>
+</body>
+</html>

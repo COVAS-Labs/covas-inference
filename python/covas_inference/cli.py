@@ -111,7 +111,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         help=(
             "Target cached token capacity as a multiple of n_ctx when auto-sizing "
-            "the KV cache budget (default: 1.5)"
+            "the KV cache budget (default: 2.0)"
         ),
     )
     parser.add_argument(

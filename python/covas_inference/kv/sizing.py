@@ -454,7 +454,7 @@ def recommend_kv_cache_bytes(
     ctx: Any,
     *,
     storage: CacheStorage = "ram",
-    target_ctx_multiplier: float = 1.5,
+    target_ctx_multiplier: float = 2.0,
     expected_active_tasks: int = 3,
     checkpoints_per_task: int = 8,
     min_bytes: int = 64 * _MIB,
@@ -468,7 +468,9 @@ def recommend_kv_cache_bytes(
 ) -> KvCacheSizingRecommendation:
     """Compute an optimal KV cache byte budget from the model's measured KV/recurrent footprint.
 
-    Empirically across COVAS workloads, holding ~1.5x `n_ctx` worth of attention KV tokens
+    Empirically across COVAS workloads, holding ~2.0x `n_ctx` worth of attention KV tokens
+    gives headroom for both the main conversation and auxiliary prompts (memory creation,
+    routing, etc.) without cache thrashing.
     (plus recurrent checkpoints for hybrid models) lands in the 80-87% hit-rate plateau with
     minimal eviction turnover while staying safely within host RAM or free GPU VRAM headroom.
     """

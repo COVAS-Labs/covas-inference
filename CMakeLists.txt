@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(covas_inference VERSION 0.2.0 LANGUAGES C CXX)
+project(covas_inference VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,6 +8,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(COVAS_BUILD_PYTHON "Build nanobind Python extension (_native)" ON)
+option(COVAS_BUILD_APP "Build standalone cross-platform covas-inference desktop + server binary" ON)
 option(COVAS_BUILD_TESTS "Build native C++ unit tests" ON)
 option(COVAS_AUTO_VULKAN "Auto-enable GGML_VULKAN when Vulkan SDK and glslc are available" ON)
 option(COVAS_FETCH_SPIRV_HEADERS "Fetch header-only SPIRV-Headers when GGML_VULKAN is enabled and not installed on system" ON)
@@ -96,6 +97,9 @@ endif()
 
 add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
 add_subdirectory(native)
+if(COVAS_BUILD_APP)
+    add_subdirectory(apps/covas-inference)
+endif()
 
 if(COVAS_BUILD_PYTHON)
     set(_covas_lib_dest "covas_inference/_lib")

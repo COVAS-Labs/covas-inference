@@ -1,0 +1,113 @@
+name: Build & Release Standalone covas-inference
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-app:
+    name: Build covas-inference (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64-vulkan
+            os: ubuntu-24.04
+            cmake_args: "-DGGML_VULKAN=ON -DCOVAS_APP_WEBVIEW=ON"
+            ext: tar.gz
+          - name: windows-x64-vulkan
+            os: windows-2022
+            cmake_args: "-DGGML_VULKAN=ON -DCOVAS_APP_WEBVIEW=ON"
+            ext: zip
+          - name: macos-arm64-metal
+            os: macos-14
+            cmake_args: "-DGGML_METAL=ON -DCOVAS_APP_WEBVIEW=ON"
+            ext: tar.gz
+
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply llama.cpp COVAS state patch
+        shell: bash
+        run: |
+          if ! git -C third_party/llama.cpp apply --reverse --check ../../patches/llama.cpp-covas-state-ext.patch 2>/dev/null; then
+            git -C third_party/llama.cpp apply ../../patches/llama.cpp-covas-state-ext.patch
+          fi
+
+      - name: Install Linux build dependencies (Vulkan + WebKitGTK)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build pkg-config \
+            libvulkan-dev glslc spirv-headers \
+            libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Install Windows Vulkan SDK
+        if: runner.os == 'Windows'
+        uses: humbletim/setup-vulkan-sdk@v1.2.0
+        with:
+          vulkan-query-version: "1.3.296.0"
+          vulkan-components: "Vulkan-Headers,Vulkan-Loader,shaderc"
+
+      - name: Configure CMake (standalone C++ app, no Python required)
+        shell: bash
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCOVAS_BUILD_PYTHON=OFF \
+            -DCOVAS_BUILD_TESTS=OFF \
+            -DCOVAS_BUILD_APP=ON \
+            ${{ matrix.cmake_args }}
+
+      - name: Build covas-inference
+        shell: bash
+        run: |
+          cmake --build build --config Release --target covas-inference --parallel
+
+      - name: Package standalone archive
+        shell: bash
+        run: |
+          mkdir -p dist/covas-inference
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp build/apps/covas-inference/Release/covas-inference.exe dist/covas-inference/
+            find build -path "*/Release/*.dll" -exec cp -u {} dist/covas-inference/ \;
+            7z a "dist/covas-inference-${{ matrix.name }}.zip" ./dist/covas-inference/*
+          else
+            cp build/apps/covas-inference/covas-inference dist/covas-inference/
+            find build -maxdepth 4 \( -name "*.so*" -o -name "*.dylib" \) -exec cp -P {} dist/covas-inference/ \;
+            tar -czf "dist/covas-inference-${{ matrix.name }}.tar.gz" -C dist covas-inference
+          fi
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: covas-inference-${{ matrix.name }}
+          path: dist/covas-inference-${{ matrix.name }}.${{ matrix.ext }}
+
+  publish-release:
+    name: Attach binaries to GitHub Release
+    needs: build-app
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
