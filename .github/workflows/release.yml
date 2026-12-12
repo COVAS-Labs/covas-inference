@@ -55,10 +55,14 @@ jobs:
 
       - name: Install Windows Vulkan SDK
         if: runner.os == 'Windows'
-        uses: humbletim/setup-vulkan-sdk@v1.2.0
-        with:
-          vulkan-query-version: "1.3.296.0"
-          vulkan-components: "Vulkan-Headers,Vulkan-Loader,shaderc"
+        shell: pwsh
+        run: |
+          $ver = "1.3.296.0"
+          $exe = "$env:RUNNER_TEMP\vulkan-sdk.exe"
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$ver/windows/VulkanSDK-$ver-Installer.exe" -OutFile $exe
+          Start-Process -FilePath $exe -ArgumentList "--root", "C:\VulkanSDK\$ver", "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait
+          "VULKAN_SDK=C:\VulkanSDK\$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "C:\VulkanSDK\$ver\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
       - name: Configure CMake (standalone C++ app, no Python required)
         shell: bash
