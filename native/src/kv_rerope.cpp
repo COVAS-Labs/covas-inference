@@ -697,14 +697,6 @@ FinalizeResult ReRopeKvCacheManager::finalize_request(
             if (pa.blob) pa.blob->release();
             continue;
         }
-        if (!pa.is_pinned) {
-            if ((pruning_.max_bytes > 0 && after_b + pa.sz > pruning_.max_bytes) ||
-                (pruning_.max_entries > 0 && after_e + 1 > pruning_.max_entries)) {
-                if (pa.blob) pa.blob->release();
-                continue;
-            }
-        }
-        ++insert_order_;
         int32_t restored_reuse = 0;
         double first_at = now_wall;
         double first_mono = now_mono;
@@ -715,8 +707,24 @@ FinalizeResult ReRopeKvCacheManager::finalize_request(
             if (git->second.first_inserted_at > 0.0) first_at = git->second.first_inserted_at;
             if (git->second.first_inserted_mono > 0.0) first_mono = git->second.first_inserted_mono;
             if (git->second.first_inserted_seq > 0) first_seq = git->second.first_inserted_seq;
-            ghosts_.erase(git);
         }
+        // If it still doesn't fit after eviction, keep its hash/counter/timestamps in ghosts_
+        // so repeated appearances count up until it earns a spot.
+        if (!pa.is_pinned) {
+            if ((pruning_.max_bytes > 0 && after_b + pa.sz > pruning_.max_bytes) ||
+                (pruning_.max_entries > 0 && after_e + 1 > pruning_.max_entries)) {
+                if (pa.blob) pa.blob->release();
+                Entry ghost_e{
+                    pa.hash, pa.name, pa.role, {}, nullptr,
+                    pa.start_pos, restored_reuse, first_at, now_wall, first_mono, now_mono,
+                    first_seq, access_seq_, task_ref.request_count, false, 0
+                };
+                record_ghost(result.task_hash, ghost_e);
+                continue;
+            }
+        }
+        ghosts_.erase(gkey);
+        ++insert_order_;
         task_ref.entries[pa.hash] = Entry{
             pa.hash,
             pa.name,
@@ -817,23 +825,9 @@ PruneResult ReRopeKvCacheManager::prune(
     const uint64_t soft_e = lim_e > 0 ? static_cast<uint64_t>(lim_e * pruning_.target_ratio) : 0;
     const double now_mono = now_mono_s();
 
-    // Per-task byte usage so a single bursty append-only task (e.g. web_search)
-    // evicts its own low-reuse chunks before wiping out another active task's cache.
-    std::unordered_map<std::string, uint64_t> task_bytes;
-    for (const auto& [th, t] : tasks_) {
-        uint64_t tb = 0;
-        for (const auto& [_, e] : t.entries) {
-            tb += e.blob ? e.blob->size_bytes() : 0;
-        }
-        task_bytes[th] = tb;
-    }
-    const bool multi_task = tasks_.size() > 1;
-    const uint64_t fair_task_b = (multi_task && pruning_.max_bytes > 0)
-        ? (pruning_.max_bytes / std::max<size_t>(2, tasks_.size()))
-        : 0;
-
+    // Simple recency * frequency eviction across all unpinned chunks.
     struct Cand {
-        int tier;
+        int pinned_rank;
         double score;
         int64_t last_seq;
         std::string thash;
@@ -844,37 +838,20 @@ PruneResult ReRopeKvCacheManager::prune(
         if (!task_hash.empty() && th != task_hash) {
             continue;
         }
-        const bool task_over_share = fair_task_b > 0 && task_bytes[th] > fair_task_b;
         for (const auto& [mh, e] : t.entries) {
             if (e.pinned && !include_pinned) {
                 continue;
             }
-            const int64_t t_idle = std::max<int64_t>(0, t.request_count - e.last_used_task_req);
-            // Don't treat a proven reused chunk (e.g. tool definitions alternating on/off)
-            // as "dead" after a single turn of absence; wait until 4+ turns absent.
-            const bool is_dead = (t_idle >= 4) || (t_idle >= 1 && e.reuse_count == 0);
-            int tier = 0;
-            if (e.pinned) {
-                tier = 5;
-            } else if (is_dead) {
-                tier = 0; // dead chunk
-            } else if (e.reuse_count == 0) {
-                tier = task_over_share ? 1 : 2; // never-reused live chunk (overflowing task first)
-            } else {
-                tier = task_over_share ? 3 : 4; // proven reused chunk (overflowing task first)
-            }
-            cands.push_back({tier, retention_score(e, th, now_mono), e.last_used_seq, th, mh});
+            cands.push_back({e.pinned ? 1 : 0, retention_score(e, th, now_mono), e.last_used_seq, th, mh});
         }
     }
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-        return std::tie(a.tier, a.score, a.last_seq) < std::tie(b.tier, b.score, b.last_seq);
+        return std::tie(a.pinned_rank, a.score, a.last_seq) < std::tie(b.pinned_rank, b.score, b.last_seq);
     });
 
     for (const auto& c : cands) {
-        const bool need_soft = (soft_b > 0 && cur_b > soft_b) || (soft_e > 0 && cur_e > soft_e);
-        const bool need_hard = (lim_b > 0 && cur_b > lim_b) || (lim_e > 0 && cur_e > lim_e);
-        if (c.tier == 0 ? !need_soft : !need_hard) {
-            continue;
+        if ((lim_b == 0 || cur_b <= lim_b) && (lim_e == 0 || cur_e <= lim_e)) {
+            break;
         }
         auto tit = tasks_.find(c.thash);
         if (tit == tasks_.end()) {
