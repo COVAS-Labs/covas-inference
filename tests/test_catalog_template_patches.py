@@ -135,7 +135,7 @@ def test_split_tokens_segments_and_reuses_turns(tmp_path: Path) -> None:
 
 
 def test_model_profiles_ministral_catalog_entry() -> None:
-    """model_profiles.json defines chat_template_patches and split_tokens for Ministral 3 8B."""
+    """model_profiles.json defines chat_template_patches and split_tokens for Ministral 3 models."""
     profiles_path = (
         Path(__file__).resolve().parents[1]
         / "python"
@@ -145,15 +145,20 @@ def test_model_profiles_ministral_catalog_entry() -> None:
     )
     data = json.loads(profiles_path.read_text(encoding="utf-8"))
     models = data["models"]
-    assert "Ministral-3-8B-Instruct-2512-Q4_K_M.gguf" in models
-    entry = models["Ministral-3-8B-Instruct-2512-Q4_K_M.gguf"]
+    for filename in (
+        "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+        "Ministral-3-8B-Instruct-2512-Q4_K_M.gguf",
+        "Ministral-3-14B-Instruct-2512-Q4_K_M.gguf",
+    ):
+        assert filename in models
+        entry = models[filename]
 
-    patches = entry.get("chat_template_patches")
-    assert isinstance(patches, list) and len(patches) >= 1
-    for patch in patches:
-        assert isinstance(patch.get("find"), str) and patch["find"]
-        assert isinstance(patch.get("replace"), str)
+        patches = entry.get("chat_template_patches")
+        assert isinstance(patches, list) and len(patches) >= 1
+        for patch in patches:
+            assert isinstance(patch.get("find"), str) and patch["find"]
+            assert isinstance(patch.get("replace"), str)
 
-    split_tokens = entry.get("split_tokens")
-    assert isinstance(split_tokens, list) and len(split_tokens) >= 2
-    assert all(isinstance(tok, str) and tok for tok in split_tokens)
+        split_tokens = entry.get("split_tokens")
+        assert isinstance(split_tokens, list) and len(split_tokens) >= 2
+        assert all(isinstance(tok, str) and tok for tok in split_tokens)
