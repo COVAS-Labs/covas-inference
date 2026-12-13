@@ -251,7 +251,7 @@ def create_app(
 
     app = FastAPI(
         title="covas-inference",
-        version="0.3.7",
+        version="0.3.8",
         description="Native llama.cpp inference server with prompt and KV caching",
         lifespan=lifespan,
     )
