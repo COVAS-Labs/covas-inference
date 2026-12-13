@@ -155,7 +155,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--kv-cache-pin-task-root",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Pin each task's first/system message against automatic eviction",
+        help="Legacy option, accepted for compatibility. Cache entries are never pinned.",
     )
     parser.add_argument("--chat-template", help="Override chat template name/Jinja string")
     parser.add_argument(

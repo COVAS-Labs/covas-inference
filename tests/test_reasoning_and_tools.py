@@ -732,7 +732,7 @@ async def test_dynamic_tool_list_per_tool_rerope_caching(tmp_path: Path) -> None
         "message_1_user",
         "generation_prompt",
     ]
-    assert c0.segments[0].pinned is True
+    assert c0.segments[0].pinned is False
     assert all(len(s.tokens) > 0 for s in c0.segments)
     assert sum(len(s.tokens) for s in c0.segments) == len(c0.tokens)
 

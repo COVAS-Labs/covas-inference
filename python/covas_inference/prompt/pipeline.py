@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Sequence
 from typing import Any, Protocol, runtime_checkable
@@ -318,6 +319,16 @@ class DefaultPromptPipeline:
         json_schema: str = "",
     ) -> CompiledPrompt:
         native_msgs = _to_native_messages(messages)
+        task_message = next(
+            (msg for msg in native_msgs if msg.role == "system"),
+            native_msgs[0] if native_msgs else None,
+        )
+        task_hash = (
+            hash_message(task_message.role, task_message.content)
+            if task_message is not None
+            else hashlib.sha256(b"[]").hexdigest()
+        )
+
         native_tools = _to_native_tools(tools)
         tc_mode, tc_allowed = _parse_tool_choice(tool_choice)
         serialized_kwargs = {
@@ -362,13 +373,6 @@ class DefaultPromptPipeline:
             add_generation_prompt=add_generation_prompt,
             template_used=template,
         )
-
-        if segments and segments[0].content_hash:
-            task_hash = segments[0].content_hash
-        elif native_msgs:
-            task_hash = hash_message(native_msgs[0].role, native_msgs[0].content)
-        else:
-            task_hash = ""
 
         return CompiledPrompt(
             formatted_text=formatted_text,
@@ -460,7 +464,6 @@ class DefaultPromptPipeline:
                 tokens=preamble_tokens,
                 content_hash=hash_message("system", preamble_text),
                 cacheable=True,
-                pinned=True,
             )
         ]
         for idx, (tool, t_text, t_tokens) in enumerate(
@@ -474,7 +477,6 @@ class DefaultPromptPipeline:
                     tokens=t_tokens,
                     content_hash=hash_message("tool_def", t_text),
                     cacheable=True,
-                    pinned=False,
                 )
             )
         if footer_tokens:
@@ -486,7 +488,6 @@ class DefaultPromptPipeline:
                     tokens=footer_tokens,
                     content_hash=hash_message("system", footer_text),
                     cacheable=True,
-                    pinned=False,
                 )
             )
         return out
@@ -530,7 +531,6 @@ class DefaultPromptPipeline:
                 tokens=preamble_tokens,
                 content_hash=hash_message("system", preamble_text),
                 cacheable=True,
-                pinned=True,
             ),
             PromptSegment(
                 name="system_footer",
@@ -539,7 +539,6 @@ class DefaultPromptPipeline:
                 tokens=footer_tokens,
                 content_hash=hash_message("system", footer_text),
                 cacheable=True,
-                pinned=False,
             ),
         ]
 
@@ -683,7 +682,6 @@ class DefaultPromptPipeline:
                             tokens=seg_tokens,
                             content_hash=c_hash,
                             cacheable=True,
-                            pinned=(idx == 0 and seg_role == "system"),
                         )
                     )
 
@@ -800,7 +798,6 @@ class DefaultPromptPipeline:
                     tokens=seg_tokens,
                     content_hash=hash_message(msg.role, msg.content),
                     cacheable=True,
-                    pinned=(msg.role == "system" and idx == 0),
                 )
             )
             prev_char_pos = len(prefix_text)

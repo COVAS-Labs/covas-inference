@@ -30,16 +30,18 @@ double elapsed_ms(steady_clock_t::time_point t0) {
 
 } // namespace
 
-ReRopeKvCacheManager::ReRopeKvCacheManager(
+ChunkKvCacheManager::ChunkKvCacheManager(
     std::shared_ptr<Context> ctx,
     CachePruningConfig pruning,
     int32_t max_tokens_per_chunk,
-    std::string storage
+    std::string storage,
+    bool hybrid
 )
     : ctx_(std::move(ctx)),
       pruning_(pruning),
       max_tokens_per_chunk_(max_tokens_per_chunk),
-      storage_(std::move(storage)) {
+      storage_(std::move(storage)),
+      hybrid_(hybrid) {
     if (!ctx_) {
         throw std::invalid_argument("ReRopeKvCacheManager requires non-null Context");
     }
@@ -50,20 +52,28 @@ ReRopeKvCacheManager::ReRopeKvCacheManager(
         throw std::runtime_error("ReRopeKvCacheManager requires kv_unified=true and n_seq_max>=2");
     }
     const ModelInfo info = ctx_->model()->info();
-    if (info.is_recurrent || info.is_hybrid) {
+    if (!hybrid && (info.is_recurrent || info.is_hybrid)) {
         throw std::runtime_error("ReRopeKvCacheManager does not support recurrent or hybrid models");
     }
     if (!ctx_->memory_can_shift()) {
         throw std::runtime_error("Context memory does not support KV RoPE position shifting");
     }
-    n_swa_ = info.n_swa;
+    n_swa_ = hybrid ? 0 : info.n_swa;
 }
 
-ReRopeKvCacheManager::~ReRopeKvCacheManager() {
+ReRopeKvCacheManager::ReRopeKvCacheManager(
+    std::shared_ptr<Context> ctx,
+    CachePruningConfig pruning,
+    int32_t max_tokens_per_chunk,
+    std::string storage
+) : ChunkKvCacheManager(std::move(ctx), pruning, max_tokens_per_chunk, std::move(storage), false) {
+}
+
+ChunkKvCacheManager::~ChunkKvCacheManager() {
     clear();
 }
 
-std::vector<PromptSegment> ReRopeKvCacheManager::effective_segments(const CompiledPrompt& prompt) const {
+std::vector<PromptSegment> ChunkKvCacheManager::effective_segments(const CompiledPrompt& prompt) const {
     if (prompt.segments.empty()) {
         return {PromptSegment{"prompt", "user", prompt.formatted_text, prompt.tokens, "", false, false}};
     }
@@ -87,7 +97,7 @@ std::vector<PromptSegment> ReRopeKvCacheManager::effective_segments(const Compil
                 chunk_toks,
                 hash_chunk_tokens(seg.role, chunk_toks),
                 true,
-                seg.pinned && chunk_idx == 0,
+                false,
             });
             ++chunk_idx;
         }
@@ -95,19 +105,19 @@ std::vector<PromptSegment> ReRopeKvCacheManager::effective_segments(const Compil
     return out;
 }
 
-std::pair<uint64_t, uint64_t> ReRopeKvCacheManager::total_usage() const {
+std::pair<uint64_t, uint64_t> ChunkKvCacheManager::total_usage() const {
     uint64_t entries = 0;
     uint64_t bytes = 0;
     for (const auto& [_, t] : tasks_) {
-        entries += t.entries.size();
-        for (const auto& [__, e] : t.entries) {
+        entries += t.size();
+        for (const auto& [__, e] : t) {
             bytes += e.blob ? e.blob->size_bytes() : 0;
         }
     }
     return {entries, bytes};
 }
 
-double ReRopeKvCacheManager::pressure_for(
+double ChunkKvCacheManager::pressure_for(
     uint64_t entries,
     uint64_t bytes,
     uint64_t max_b,
@@ -118,53 +128,34 @@ double ReRopeKvCacheManager::pressure_for(
     return std::max(pb, pe);
 }
 
-double ReRopeKvCacheManager::retention_score(
-    const Entry& e,
-    const std::string& task_hash,
-    double now_mono
-) const {
-    const double idle_s = std::max(0.0, now_mono - e.last_used_mono);
-    const double age_s = std::max(0.0, now_mono - e.first_inserted_mono);
-    const int64_t idle_req = std::max<int64_t>(0, access_seq_ - e.last_used_seq);
-    const int64_t age_req = std::max<int64_t>(0, access_seq_ - e.first_inserted_seq);
-
-    const double hl_s = pruning_.recency_half_life_seconds;
-    const double hl_r = static_cast<double>(pruning_.recency_half_life_requests);
-    const double idle_steps = std::max(hl_s > 0.0 ? idle_s / hl_s : 0.0, hl_r > 0.0 ? idle_req / hl_r : 0.0);
-    const double life_windows = std::max({1.0, hl_s > 0.0 ? age_s / hl_s : 1.0, hl_r > 0.0 ? age_req / hl_r : 1.0});
-
-    const double recency = std::pow(2.0, -std::min(idle_steps, 500.0));
-    int32_t ghost = 0;
-    if (auto it = ghosts_.find(task_hash + ":" + e.msg_hash); it != ghosts_.end()) {
-        ghost = it->second.reuse_count;
+void CacheUsage::touch(int64_t seq, double wall, double mono) {
+    if (last_used_seq == seq) return;
+    if (first_inserted_seq == 0) {
+        first_inserted_seq = seq;
+        first_inserted_at = wall;
+        first_inserted_mono = mono;
+    } else {
+        ++reuse_count;
     }
-    const double eff_reuse = static_cast<double>(std::max(e.reuse_count, ghost));
-    const double reuse_density = eff_reuse / life_windows;
-    return recency * (pruning_.recency_weight + pruning_.frequency_weight * std::log2(1.0 + reuse_density));
+    last_used_seq = seq;
+    last_used_at = wall;
+    last_used_mono = mono;
 }
 
-void ReRopeKvCacheManager::record_ghost(const std::string& task_hash, const Entry& e) {
-    if (e.msg_hash.empty()) return;
-    const std::string key = task_hash + ":" + e.msg_hash;
-    auto& g = ghosts_[key];
-    g.reuse_count = std::max(g.reuse_count, e.reuse_count);
-    if (g.first_inserted_at <= 0.0 || (e.first_inserted_at > 0.0 && e.first_inserted_at < g.first_inserted_at)) {
-        g.first_inserted_at = e.first_inserted_at;
-    }
-    if (g.first_inserted_mono <= 0.0 || (e.first_inserted_mono > 0.0 && e.first_inserted_mono < g.first_inserted_mono)) {
-        g.first_inserted_mono = e.first_inserted_mono;
-    }
-    if (g.first_inserted_seq == 0 || (e.first_inserted_seq > 0 && e.first_inserted_seq < g.first_inserted_seq)) {
-        g.first_inserted_seq = e.first_inserted_seq;
-    }
-    g.last_used_at = std::max(g.last_used_at, e.last_used_at);
-    g.last_used_mono = std::max(g.last_used_mono, e.last_used_mono);
-    g.last_used_seq = std::max(g.last_used_seq, e.last_used_seq);
-    ++g.eviction_count;
-    trim_ghosts();
+double CacheUsage::score(const CachePruningConfig& config, int64_t seq, double mono) const {
+    auto windows = [&](double since, int64_t request) {
+        const double seconds = config.recency_half_life_seconds;
+        const double requests = config.recency_half_life_requests;
+        return std::max(seconds > 0 ? (mono - since) / seconds : 0.0,
+                        requests > 0 ? (seq - request) / requests : 0.0);
+    };
+    const double idle = windows(last_used_mono, last_used_seq);
+    const double age = std::max(1.0, windows(first_inserted_mono, first_inserted_seq));
+    return std::exp2(-std::min(idle, 500.0)) *
+        (config.recency_weight + config.frequency_weight * std::log2(1.0 + reuse_count / age));
 }
 
-void ReRopeKvCacheManager::trim_ghosts() {
+void ChunkKvCacheManager::trim_ghosts() {
     if (ghosts_.size() <= kMaxGhostEntries) return;
     std::vector<std::pair<int64_t, std::string>> order;
     order.reserve(ghosts_.size());
@@ -179,7 +170,7 @@ void ReRopeKvCacheManager::trim_ghosts() {
     }
 }
 
-int32_t ReRopeKvCacheManager::decode_chunked(
+int32_t ChunkKvCacheManager::decode_chunked(
     const std::vector<int32_t>& tokens,
     int32_t start_pos,
     int32_t seq_id,
@@ -284,12 +275,6 @@ PrefillResult ReRopeKvCacheManager::prefill(
     ++access_seq_;
 
     auto& task = tasks_[task_hash];
-    if (task.task_hash.empty()) {
-        task.task_hash = task_hash;
-        task.first_inserted_at = now_wall;
-    }
-    task.last_used_at = now_wall;
-    ++task.request_count;
 
     const auto segs = effective_segments(prompt);
     const int32_t staging_seq = (seq_id == 0) ? 1 : 0;
@@ -305,10 +290,8 @@ PrefillResult ReRopeKvCacheManager::prefill(
         const int32_t sl = static_cast<int32_t>(segs[i].tokens.size());
         Entry* hit = nullptr;
         if (segs[i].cacheable && !segs[i].content_hash.empty()) {
-            auto it = task.entries.find(segs[i].content_hash);
-            if (it != task.entries.end() &&
-                static_cast<int32_t>(it->second.tokens.size()) == sl &&
-                ((it->second.base_pos == 0) == (cursor == 0))) {
+            auto it = task.find(segs[i].content_hash);
+            if (it != task.end() && it->second.matches(segs[i], cursor)) {
                 hit = &it->second;
             }
         }
@@ -344,8 +327,8 @@ PrefillResult ReRopeKvCacheManager::prefill(
                 {"status", is_hit ? "hit" : (segs[i].cacheable ? "miss" : "uncacheable")},
                 {"shift", is_hit ? (seg_starts[i] - seg_hits[i]->base_pos) : 0},
                 {"rerope_shift", is_hit ? (seg_starts[i] - seg_hits[i]->base_pos) : 0},
-                {"reuse_count", is_hit ? seg_hits[i]->reuse_count : 0},
-                {"pinned", is_hit ? seg_hits[i]->pinned : segs[i].pinned},
+                {"reuse_count", is_hit ? seg_hits[i]->usage.reuse_count : 0},
+                {"pinned", false},
             });
         }
         on_event(json{
@@ -446,12 +429,7 @@ PrefillResult ReRopeKvCacheManager::prefill(
             const double r_ms = elapsed_ms(t_res);
             res.cache_restore_ms += r_ms;
 
-            ++hit->reuse_count;
-            hit->last_used_at = now_wall;
-            hit->last_used_mono = now_mono;
-            hit->last_used_seq = access_seq_;
-            hit->last_used_task_req = task.request_count;
-
+            hit->usage.touch(access_seq_, now_wall, now_mono);
             res.cached_tokens += sl;
             ++res.cache_hits;
             res.segments.push_back(SegmentCacheEvent{
@@ -465,7 +443,7 @@ PrefillResult ReRopeKvCacheManager::prefill(
                 "hit",
                 delta,
                 hit->base_pos,
-                hit->reuse_count,
+                hit->usage.reuse_count,
                 hit->blob ? hit->blob->size_bytes() : 0,
                 r_ms,
                 false,
@@ -478,11 +456,6 @@ PrefillResult ReRopeKvCacheManager::prefill(
             const bool is_c = seg.cacheable && !seg.content_hash.empty();
             if (is_c) {
                 ++res.cache_misses;
-                if (auto git = ghosts_.find(task_hash + ":" + seg.content_hash); git != ghosts_.end()) {
-                    git->second.last_used_at = now_wall;
-                    git->second.last_used_mono = now_mono;
-                    git->second.last_used_seq = access_seq_;
-                }
                 if (!seen_new[seg.content_hash]) {
                     seen_new[seg.content_hash] = true;
                     NewSegmentRef nr{seg, s_pos, e_pos};
@@ -523,7 +496,7 @@ PrefillResult ReRopeKvCacheManager::prefill(
             );
         }
     } else {
-        // All segments hit: re-evaluate last token to populate output logits
+        // The last segment hit. Re-evaluate one token for output logits.
         if (needs_rerope_flush) {
             const auto t_r = steady_clock_t::now();
             ctx_->kv_update(false);
@@ -540,19 +513,9 @@ PrefillResult ReRopeKvCacheManager::prefill(
     }
 
     res.prefill_total_ms = elapsed_ms(t_start);
-    if (on_event) {
-        on_event(json{
-            {"type", "pp_done"},
-            {"task_hash", task_hash},
-            {"decoded_tokens", res.decoded_tokens},
-            {"total_ms", std::round(res.prefill_total_ms * 100.0) / 100.0},
-        }.dump());
-    }
     ++requests_prepared_;
     total_prompt_tokens_ += static_cast<uint64_t>(n_total);
     total_cached_tokens_ += static_cast<uint64_t>(res.cached_tokens);
-    task.total_prompt_tokens += static_cast<uint64_t>(n_total);
-    task.total_cached_tokens += static_cast<uint64_t>(res.cached_tokens);
 
     if (on_event) {
         const double hit_pct = n_total > 0 ? (100.0 * res.cached_tokens / n_total) : 0.0;
@@ -575,9 +538,9 @@ PrefillResult ReRopeKvCacheManager::prefill(
     return res;
 }
 
-void ReRopeKvCacheManager::commit_tokens(int32_t, const std::vector<int32_t>&) {}
+void ChunkKvCacheManager::commit_tokens(int32_t, const std::vector<int32_t>&) {}
 
-FinalizeResult ReRopeKvCacheManager::finalize_request(
+FinalizeResult ChunkKvCacheManager::finalize_request(
     const PrefillResult& result,
     const EventCallback& on_event
 ) {
@@ -597,34 +560,31 @@ FinalizeResult ReRopeKvCacheManager::finalize_request(
     const double now_mono = now_mono_s();
     const int32_t scratch_seq = (result.seq_id == 0) ? 1 : 0;
 
-    struct PendingAdmit {
-        std::string hash;
-        std::string name;
-        std::string role;
-        std::vector<int32_t> tokens;
-        std::shared_ptr<StateBlob> blob;
-        int32_t start_pos = 0;
-        uint64_t sz = 0;
-        std::string blob_storage;
-        bool is_pinned = false;
+    std::vector<Entry> pending;
+    auto stage = [&](Entry entry) {
+        if (!entry.blob || entry.blob->size_bytes() == 0) return;
+        const std::string key = result.task_hash + ":" + entry.msg_hash;
+        if (auto ghost = ghosts_.find(key); ghost != ghosts_.end()) {
+            entry.usage = ghost->second;
+        }
+        entry.usage.touch(access_seq_, now_wall, now_mono);
+        entry.insert_order = ++insert_order_;
+        pending.push_back(std::move(entry));
     };
-    std::vector<PendingAdmit> pending;
-    uint64_t pending_bytes = 0;
-
     for (const auto& nr : result.new_segments) {
         const auto& seg = nr.segment;
-        if (seg.content_hash.empty() || task.entries.count(seg.content_hash)) {
-            continue;
-        }
+        if (seg.content_hash.empty()) continue;
+        auto existing = task.find(seg.content_hash);
+        if (existing != task.end() && existing->second.matches(seg, nr.start_pos)) continue;
         std::shared_ptr<StateBlob> blob;
         if (auto pre_it = result.pre_serialized_kv.find(seg.content_hash);
             pre_it != result.pre_serialized_kv.end() && pre_it->second) {
-            ctx_->kv_seq_rm(result.seq_id, nr.start_pos, nr.end_pos);
+            if (!hybrid_) ctx_->kv_seq_rm(result.seq_id, nr.start_pos, nr.end_pos);
             blob = pre_it->second;
         } else {
             ctx_->kv_seq_rm(scratch_seq, -1, -1);
             ctx_->kv_seq_cp(result.seq_id, scratch_seq, nr.start_pos, nr.end_pos);
-            ctx_->kv_seq_rm(result.seq_id, nr.start_pos, nr.end_pos);
+            if (!hybrid_) ctx_->kv_seq_rm(result.seq_id, nr.start_pos, nr.end_pos);
             if (n_swa_ > 0) {
                 const auto b = ctx_->kv_seq_bounds(scratch_seq);
                 if (b.empty || b.pos_min != nr.start_pos || b.pos_max != nr.end_pos - 1) {
@@ -633,142 +593,56 @@ FinalizeResult ReRopeKvCacheManager::finalize_request(
                 }
             }
             const auto t_ser = steady_clock_t::now();
-            blob = ctx_->state_seq_save_blob(scratch_seq, LLAMA_STATE_SEQ_FLAGS_NONE, storage_);
+            const auto flags = hybrid_ ? LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE;
+            blob = ctx_->state_seq_save_blob(scratch_seq, flags, storage_);
             fin.cache_serialize_ms += elapsed_ms(t_ser);
             ctx_->kv_seq_rm(scratch_seq, -1, -1);
         }
 
-        const uint64_t sz = blob ? blob->size_bytes() : 0;
-        if (pruning_.max_bytes > 0 && sz > pruning_.max_bytes) {
-            if (blob) {
-                blob->release();
-            }
-            continue;
+        Entry entry{seg.content_hash, seg.name, seg.role, seg.tokens, std::move(blob), nr.start_pos};
+        if (existing != task.end()) {
+            // A later position cannot supply the attention sink. Keep the newly decoded copy.
+            entry.usage = existing->second.usage;
+            task.erase(existing);
         }
-
-        const bool is_pinned = pruning_.pin_task_root &&
-            (seg.pinned || seg.content_hash == result.task_hash);
-        const std::string blob_storage = blob ? blob->storage() : storage_;
-        pending_bytes += sz;
-        pending.push_back(PendingAdmit{
-            seg.content_hash,
-            seg.name,
-            seg.role,
-            seg.tokens,
-            std::move(blob),
-            nr.start_pos,
-            sz,
-            blob_storage,
-            is_pinned,
-        });
+        stage(std::move(entry));
     }
-
+    for (const auto& checkpoint : result.checkpoints) {
+        if (!task.contains(checkpoint.key)) {
+            stage(Entry{checkpoint.key, {}, {}, {}, checkpoint.blob, checkpoint.end_pos,
+                        checkpoint.chunk_hashes});
+        }
+    }
     ctx_->kv_clear(false);
 
-    // Evict BEFORE admitting new entries so space is freed first and newly written chunks
-    // are never immediately evicted in the same commit.
-    PruneResult pr;
-    {
-        auto [cur_e, cur_b] = total_usage();
-        const bool need_b = pruning_.max_bytes > 0 && (cur_b + pending_bytes > pruning_.max_bytes);
-        const bool need_e = pruning_.max_entries > 0 && (cur_e + pending.size() > pruning_.max_entries);
-        if (need_b || need_e) {
-            std::optional<uint64_t> tgt_b;
-            std::optional<uint64_t> tgt_e;
-            if (pruning_.max_bytes > 0) {
-                tgt_b = (pruning_.max_bytes > pending_bytes)
-                    ? (pruning_.max_bytes - pending_bytes)
-                    : 1;
-            }
-            if (pruning_.max_entries > 0) {
-                tgt_e = (pruning_.max_entries > pending.size())
-                    ? (pruning_.max_entries - pending.size())
-                    : 1;
-            }
-            pr = prune(tgt_b, tgt_e);
-            // If still over budget because all remaining entries are pinned, retire oldest pinned entries too.
-            auto [rem_e, rem_b] = total_usage();
-            if ((pruning_.max_bytes > 0 && rem_b + pending_bytes > pruning_.max_bytes) ||
-                (pruning_.max_entries > 0 && rem_e + pending.size() > pruning_.max_entries)) {
-                const auto pr_pin = prune(tgt_b, tgt_e, "", /*include_pinned=*/true);
-                pr.evicted_entries += pr_pin.evicted_entries;
-                pr.evicted_bytes += pr_pin.evicted_bytes;
-                pr.prune_ms += pr_pin.prune_ms;
-                pr.evicted_hashes.insert(pr.evicted_hashes.end(), pr_pin.evicted_hashes.begin(), pr_pin.evicted_hashes.end());
-                pr.evicted_ids.insert(pr.evicted_ids.end(), pr_pin.evicted_ids.begin(), pr_pin.evicted_ids.end());
-            }
-        }
-    }
-
+    const auto pr = make_room(std::nullopt, std::nullopt, "", result.task_hash, pending);
     json stored_items = json::array();
-    auto [after_e, after_b] = total_usage();
     auto& task_ref = tasks_[result.task_hash];
-    for (auto& pa : pending) {
-        if (task_ref.entries.count(pa.hash)) {
-            if (pa.blob) pa.blob->release();
-            continue;
-        }
-        int32_t restored_reuse = 0;
-        double first_at = now_wall;
-        double first_mono = now_mono;
-        int64_t first_seq = access_seq_;
-        const std::string gkey = result.task_hash + ":" + pa.hash;
-        if (auto git = ghosts_.find(gkey); git != ghosts_.end()) {
-            restored_reuse = git->second.reuse_count + 1;
-            if (git->second.first_inserted_at > 0.0) first_at = git->second.first_inserted_at;
-            if (git->second.first_inserted_mono > 0.0) first_mono = git->second.first_inserted_mono;
-            if (git->second.first_inserted_seq > 0) first_seq = git->second.first_inserted_seq;
-        }
-        // Enforce total cache budget for ALL entries (including pinned) so budget is never exceeded.
-        if ((pruning_.max_bytes > 0 && after_b + pa.sz > pruning_.max_bytes) ||
-            (pruning_.max_entries > 0 && after_e + 1 > pruning_.max_entries)) {
-            if (pa.blob) pa.blob->release();
-            Entry ghost_e{
-                pa.hash, pa.name, pa.role, {}, nullptr,
-                pa.start_pos, restored_reuse, first_at, now_wall, first_mono, now_mono,
-                first_seq, access_seq_, task_ref.request_count, false, 0
-            };
-            record_ghost(result.task_hash, ghost_e);
-            continue;
-        }
-        ghosts_.erase(gkey);
-        ++insert_order_;
-        task_ref.entries[pa.hash] = Entry{
-            pa.hash,
-            pa.name,
-            pa.role,
-            std::move(pa.tokens),
-            std::move(pa.blob),
-            pa.start_pos,
-            restored_reuse,
-            first_at,
-            now_wall,
-            first_mono,
-            now_mono,
-            first_seq,
-            access_seq_,
-            task_ref.request_count,
-            pa.is_pinned,
-            insert_order_,
-        };
-        ++after_e;
-        after_b += pa.sz;
+    for (auto& entry : pending) {
+        if (!entry.blob) continue;
+        const auto key = entry.msg_hash;
+        const auto id = result.task_hash + ":" + key;
+        ghosts_.erase(id);
+        const uint64_t size = entry.blob->size_bytes();
         ++fin.stored_entries;
-        fin.stored_bytes += pa.sz;
-        stored_items.push_back(json{
-            {"id", result.task_hash + ":" + pa.hash},
-            {"task_hash", result.task_hash},
-            {"task_tag", result.task_hash.substr(0, std::min<size_t>(12, result.task_hash.size()))},
-            {"msg_hash", pa.hash},
-            {"name", pa.name},
-            {"role", pa.role},
-            {"n_tokens", static_cast<int32_t>(task_ref.entries[pa.hash].tokens.size())},
-            {"size_bytes", pa.sz},
-            {"storage", pa.blob_storage},
-            {"reuse_count", restored_reuse},
-            {"pinned", pa.is_pinned},
-            {"insert_order", insert_order_},
-        });
+        fin.stored_bytes += size;
+        if (!entry.is_checkpoint()) {
+            stored_items.push_back(json{
+                {"id", id},
+                {"task_hash", result.task_hash},
+                {"task_tag", result.task_hash.substr(0, 12)},
+                {"msg_hash", key},
+                {"name", entry.name},
+                {"role", entry.role},
+                {"n_tokens", entry.tokens.size()},
+                {"size_bytes", size},
+                {"storage", entry.blob->storage()},
+                {"reuse_count", entry.usage.reuse_count},
+                {"pinned", false},
+                {"insert_order", entry.insert_order},
+            });
+        }
+        task_ref.emplace(key, std::move(entry));
     }
 
     fin.evicted_entries = pr.evicted_entries;
@@ -779,10 +653,11 @@ FinalizeResult ReRopeKvCacheManager::finalize_request(
     fin.cache_total_entries = static_cast<int32_t>(tot_e);
     fin.cache_total_bytes = tot_b;
     fin.cache_pressure = pressure_for(tot_e, tot_b, pruning_.max_bytes, pruning_.max_entries);
-    fin.task_entry_count = static_cast<int32_t>(task_ref.entries.size());
-    for (const auto& [_, e] : task_ref.entries) {
+    fin.task_entry_count = static_cast<int32_t>(task_ref.size());
+    for (const auto& [_, e] : task_ref) {
         fin.task_total_bytes += e.blob ? e.blob->size_bytes() : 0;
     }
+    if (task_ref.empty()) tasks_.erase(result.task_hash);
     fin.cache_store_ms = elapsed_ms(t0);
 
     if (on_event) {
@@ -805,148 +680,127 @@ FinalizeResult ReRopeKvCacheManager::finalize_request(
     return fin;
 }
 
-PruneResult ReRopeKvCacheManager::prune(
+PruneResult ChunkKvCacheManager::prune(
     std::optional<uint64_t> target_bytes,
     std::optional<uint64_t> max_entries,
     const std::string& task_hash,
-    bool include_pinned
+    bool /*include_pinned*/
 ) {
-    const auto t0 = steady_clock_t::now();
-    const uint64_t lim_b = target_bytes.value_or(pruning_.max_bytes);
-    const uint64_t lim_e = max_entries.value_or(pruning_.max_entries);
+    std::vector<Entry> pending;
+    return make_room(target_bytes, max_entries, task_hash, "", pending);
+}
 
-    auto [cur_e, cur_b] = total_usage();
+PruneResult ChunkKvCacheManager::make_room(
+    std::optional<uint64_t> bytes, std::optional<uint64_t> entries, const std::string& task_filter,
+    const std::string& incoming_task, std::vector<Entry>& pending
+) {
+    const auto start = steady_clock_t::now();
+    auto [count, size] = total_usage();
     PruneResult res;
-    res.remaining_entries = static_cast<int32_t>(cur_e);
-    res.remaining_bytes = cur_b;
-    res.pressure_before = pressure_for(cur_e, cur_b, lim_b, lim_e);
-    res.pressure_after = res.pressure_before;
-
-    const bool over_b = lim_b > 0 && cur_b > lim_b;
-    const bool over_e = lim_e > 0 && cur_e > lim_e;
-    if (!over_b && !over_e) {
-        res.prune_ms = elapsed_ms(t0);
-        return res;
+    res.pressure_before = pressure_for(count, size, pruning_.max_bytes, pruning_.max_entries);
+    if (!bytes && !entries) {
+        if (pruning_.max_bytes) bytes = pruning_.max_bytes;
+        if (pruning_.max_entries) entries = pruning_.max_entries;
     }
 
-    const uint64_t soft_b = lim_b > 0 ? static_cast<uint64_t>(lim_b * pruning_.target_ratio) : 0;
-    const uint64_t soft_e = lim_e > 0 ? static_cast<uint64_t>(lim_e * pruning_.target_ratio) : 0;
-    const double now_mono = now_mono_s();
-
-    // Simple recency * frequency eviction across all unpinned chunks.
-    struct Cand {
-        int pinned_rank;
-        double score;
-        int64_t last_seq;
-        std::string thash;
-        std::string mhash;
-    };
-    std::vector<Cand> cands;
-    for (const auto& [th, t] : tasks_) {
-        if (!task_hash.empty() && th != task_hash) {
-            continue;
+    // Rank pending and resident state together before writing anything. A large
+    // checkpoint that cannot fit leaves room for smaller, lower-ranked chunks.
+    uint64_t incoming_bytes = 0;
+    for (const auto& entry : pending) incoming_bytes += entry.blob->size_bytes();
+    if ((bytes && size + incoming_bytes > *bytes) || (entries && count + pending.size() > *entries)) {
+        struct Candidate {
+            double score;
+            std::string task;
+            Entry* entry;
+            bool incoming;
+        };
+        std::vector<Candidate> candidates;
+        const double now = now_mono_s();
+        auto rank = [&](const std::string& th, Entry& entry, bool incoming) {
+            candidates.push_back({entry.usage.score(pruning_, access_seq_, now), th, &entry, incoming});
+        };
+        for (auto& [th, task] : tasks_) {
+            if (!task_filter.empty() && task_filter != th) continue;
+            for (auto& [_, entry] : task) rank(th, entry, false);
         }
-        for (const auto& [mh, e] : t.entries) {
-            if (e.pinned && !include_pinned) {
+        for (auto& entry : pending) rank(incoming_task, entry, true);
+        std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+            return std::tie(a.score, a.entry->usage.last_used_seq, a.entry->insert_order) >
+                   std::tie(b.score, b.entry->usage.last_used_seq, b.entry->insert_order);
+        });
+        uint64_t kept_bytes = 0;
+        uint64_t kept_count = 0;
+        for (const auto& candidate : candidates) {
+            auto& entry = *candidate.entry;
+            const auto entry_size = entry.blob->size_bytes();
+            if ((!bytes || kept_bytes + entry_size <= *bytes) && (!entries || kept_count < *entries)) {
+                kept_bytes += entry_size;
+                ++kept_count;
                 continue;
             }
-            cands.push_back({e.pinned ? 1 : 0, retention_score(e, th, now_mono), e.last_used_seq, th, mh});
+            const auto id = candidate.task + ":" + entry.msg_hash;
+            ghosts_[id] = entry.usage;
+            entry.blob->release();
+            entry.blob.reset();
+            if (candidate.incoming) continue;
+            --count;
+            size -= entry_size;
+            ++res.evicted_entries;
+            res.evicted_bytes += entry_size;
+            res.evicted_hashes.push_back(entry.msg_hash);
+            res.evicted_ids.push_back(id);
+            auto& task = tasks_.at(candidate.task);
+            task.erase(res.evicted_hashes.back());
+            if (task.empty()) tasks_.erase(candidate.task);
         }
+        trim_ghosts();
     }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-        return std::tie(a.pinned_rank, a.score, a.last_seq) < std::tie(b.pinned_rank, b.score, b.last_seq);
-    });
-
-    for (const auto& c : cands) {
-        if ((lim_b == 0 || cur_b <= lim_b) && (lim_e == 0 || cur_e <= lim_e)) {
-            break;
-        }
-        auto tit = tasks_.find(c.thash);
-        if (tit == tasks_.end()) {
-            continue;
-        }
-        auto eit = tit->second.entries.find(c.mhash);
-        if (eit == tit->second.entries.end()) {
-            continue;
-        }
-        const uint64_t sz = eit->second.blob ? eit->second.blob->size_bytes() : 0;
-        record_ghost(c.thash, eit->second);
-        if (eit->second.blob) {
-            eit->second.blob->release();
-        }
-        tit->second.entries.erase(eit);
-        ++tit->second.evicted_entries;
-        tit->second.evicted_bytes += sz;
-        ++total_evicted_entries_;
-        total_evicted_bytes_ += sz;
-        --cur_e;
-        cur_b = cur_b >= sz ? (cur_b - sz) : 0;
-        ++res.evicted_entries;
-        res.evicted_bytes += sz;
-        res.evicted_hashes.push_back(c.mhash);
-        res.evicted_ids.push_back(c.thash + ":" + c.mhash);
-        if (tit->second.entries.empty()) {
-            tasks_.erase(tit);
-        }
-    }
-    if (res.evicted_entries > 0) {
-        ++prune_count_;
-    }
-
-    res.remaining_entries = static_cast<int32_t>(cur_e);
-    res.remaining_bytes = cur_b;
-    res.pressure_after = pressure_for(cur_e, cur_b, lim_b, lim_e);
-    res.prune_ms = elapsed_ms(t0);
+    total_evicted_entries_ += res.evicted_entries;
+    total_evicted_bytes_ += res.evicted_bytes;
+    if (res.evicted_entries) ++prune_count_;
+    res.remaining_entries = static_cast<int32_t>(count);
+    res.remaining_bytes = size;
+    res.pressure_after = pressure_for(count, size, pruning_.max_bytes, pruning_.max_entries);
+    res.prune_ms = elapsed_ms(start);
     return res;
 }
 
-void ReRopeKvCacheManager::clear(
-    std::optional<int32_t> seq_id,
-    const std::string& task_hash
-) {
+void ChunkKvCacheManager::clear(std::optional<int32_t> seq_id, const std::string& task_hash) {
     if (!task_hash.empty()) {
-        if (auto it = tasks_.find(task_hash); it != tasks_.end()) {
-            for (auto& [_, e] : it->second.entries) {
-                if (e.blob) {
-                    e.blob->release();
-                }
-            }
-            tasks_.erase(it);
-        }
-        const std::string prefix = task_hash + ":";
-        for (auto git = ghosts_.begin(); git != ghosts_.end(); ) {
-            if (git->first.rfind(prefix, 0) == 0) git = ghosts_.erase(git);
-            else ++git;
-        }
-        return;
-    }
-    if (seq_id.has_value()) {
+        tasks_.erase(task_hash);
+        const auto prefix = task_hash + ":";
+        std::erase_if(ghosts_, [&](const auto& ghost) { return ghost.first.starts_with(prefix); });
+    } else if (seq_id.has_value()) {
         ctx_->kv_seq_rm(*seq_id, -1, -1);
-        return;
+    } else {
+        ctx_->kv_clear(false);
+        tasks_.clear();
+        ghosts_.clear();
     }
-    ctx_->kv_clear(false);
-    for (auto& [_, t] : tasks_) {
-        for (auto& [__, e] : t.entries) {
-            if (e.blob) {
-                e.blob->release();
-            }
-        }
-    }
-    tasks_.clear();
-    ghosts_.clear();
 }
 
-std::string ReRopeKvCacheManager::stats_json() const {
+std::string ChunkKvCacheManager::stats_json() const {
     auto [tot_e, tot_b] = total_usage();
+    uint64_t checkpoint_bytes = 0;
+    json checkpoints = json::array();
     uint64_t ram_b = 0;
     uint64_t vram_b = 0;
     std::vector<std::pair<int64_t, json>> blocks_raw;
     for (const auto& [th, t] : tasks_) {
         const std::string tag = th.substr(0, std::min<size_t>(12, th.size()));
-        for (const auto& [_, e] : t.entries) {
+        for (const auto& [_, e] : t) {
             const uint64_t sz = e.blob ? e.blob->size_bytes() : 0;
             ram_b += e.blob ? e.blob->ram_bytes() : 0;
             vram_b += e.blob ? e.blob->vram_bytes() : 0;
+            if (e.is_checkpoint()) {
+                checkpoint_bytes += sz;
+                checkpoints.push_back({
+                    {"task_hash", th}, {"prefix_hash", e.msg_hash.substr(5)},
+                    {"end_pos", e.base_pos}, {"reuse_count", e.usage.reuse_count},
+                    {"last_used_seq", e.usage.last_used_seq}, {"size_bytes", sz},
+                });
+                continue;
+            }
             blocks_raw.push_back({
                 e.insert_order,
                 json{
@@ -959,8 +813,8 @@ std::string ReRopeKvCacheManager::stats_json() const {
                     {"n_tokens", static_cast<int32_t>(e.tokens.size())},
                     {"size_bytes", sz},
                     {"storage", e.blob ? e.blob->storage() : "ram"},
-                    {"reuse_count", e.reuse_count},
-                    {"pinned", e.pinned},
+                    {"reuse_count", e.usage.reuse_count},
+                    {"pinned", false},
                     {"insert_order", e.insert_order},
                 },
             });
@@ -977,8 +831,8 @@ std::string ReRopeKvCacheManager::stats_json() const {
     const double hit_ratio = total_prompt_tokens_ > 0
         ? static_cast<double>(total_cached_tokens_) / static_cast<double>(total_prompt_tokens_)
         : 0.0;
-    return json{
-        {"mode", "rerope"},
+    json stats = {
+        {"mode", mode_name()},
         {"storage", storage_},
         {"ram_bytes", ram_b},
         {"vram_bytes", vram_b},
@@ -1003,8 +857,19 @@ std::string ReRopeKvCacheManager::stats_json() const {
         {"total_prompt_tokens", total_prompt_tokens_},
         {"total_cached_tokens", total_cached_tokens_},
         {"cache_hit_ratio", hit_ratio},
-        {"blocks", blocks},
-    }.dump();
+        {"blocks", std::move(blocks)},
+    };
+    if (hybrid_) {
+        stats["replay_window"] = replay_window_ ? json(*replay_window_) : json(nullptr);
+        stats["probe_curve"] = json::object();
+        for (const auto& [k, v] : probe_curve_) stats["probe_curve"][std::to_string(k)] = v;
+        stats["split_restores"] = split_restores_;
+        stats["exact_prefix_restores"] = exact_prefix_restores_;
+        stats["recurrent_checkpoints"] = checkpoints.size();
+        stats["recurrent_checkpoint_bytes"] = checkpoint_bytes;
+        stats["checkpoints"] = std::move(checkpoints);
+    }
+    return stats.dump();
 }
 
 } // namespace covas

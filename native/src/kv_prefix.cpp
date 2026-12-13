@@ -18,6 +18,10 @@ double now_wall_s() {
     return std::chrono::duration<double>(system_clock_t::now().time_since_epoch()).count();
 }
 
+double now_mono_s() {
+    return std::chrono::duration<double>(steady_clock_t::now().time_since_epoch()).count();
+}
+
 double elapsed_ms(steady_clock_t::time_point t0) {
     return std::chrono::duration<double, std::milli>(steady_clock_t::now() - t0).count();
 }
@@ -52,7 +56,7 @@ PrefixKvCacheManager::~PrefixKvCacheManager() {
     clear();
 }
 
-void PrefixKvCacheManager::capture_checkpoint(int32_t seq_id, bool pinned) {
+void PrefixKvCacheManager::capture_checkpoint(int32_t seq_id) {
     if (!enable_checkpoints_ || !needs_partial_checkpoints_) {
         return;
     }
@@ -69,7 +73,7 @@ void PrefixKvCacheManager::capture_checkpoint(int32_t seq_id, bool pinned) {
     for (auto& c : slot.checkpoints) {
         if (c.n_tokens == n_tok) {
             if (c.prefix_hash == phash) {
-                if (pinned) c.pinned = true;
+                c.usage.touch(access_seq_, now_wall_s(), now_mono_s());
                 return;
             }
             // Equal-length checkpoint from a different branch: replace it.
@@ -83,7 +87,8 @@ void PrefixKvCacheManager::capture_checkpoint(int32_t seq_id, bool pinned) {
             c.prefix_hash = phash;
             c.blob = std::move(blob);
             c.flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
-            c.pinned = pinned;
+            c.usage = {};
+            c.usage.touch(access_seq_, now_wall_s(), now_mono_s());
             ++checkpoints_captured_;
             return;
         }
@@ -93,23 +98,19 @@ void PrefixKvCacheManager::capture_checkpoint(int32_t seq_id, bool pinned) {
         return;
     }
     slot.checkpoints.push_back(SlotCheckpoint{
-        n_tok, b.pos_min, b.pos_max, phash, std::move(blob), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, pinned
+        n_tok, b.pos_min, b.pos_max, phash, std::move(blob), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, {}
     });
+    slot.checkpoints.back().usage.touch(access_seq_, now_wall_s(), now_mono_s());
     std::sort(slot.checkpoints.begin(), slot.checkpoints.end(), [](const auto& a, const auto& b) {
         return a.n_tokens < b.n_tokens;
     });
     while (static_cast<int32_t>(slot.checkpoints.size()) > max_slot_checkpoints_) {
-        size_t drop = 0;
-        for (size_t i = 0; i < slot.checkpoints.size(); ++i) {
-            if (!slot.checkpoints[i].pinned) {
-                drop = i;
-                break;
-            }
-        }
-        if (slot.checkpoints[drop].blob) {
-            slot.checkpoints[drop].blob->release();
-        }
-        slot.checkpoints.erase(slot.checkpoints.begin() + drop);
+        const auto now = now_mono_s();
+        const auto victim = std::min_element(slot.checkpoints.begin(), slot.checkpoints.end(),
+            [&](const auto& a, const auto& b) {
+                return a.usage.score(pruning_, access_seq_, now) < b.usage.score(pruning_, access_seq_, now);
+            });
+        slot.checkpoints.erase(victim);
     }
     ++checkpoints_captured_;
 }
@@ -117,8 +118,7 @@ void PrefixKvCacheManager::capture_checkpoint(int32_t seq_id, bool pinned) {
 void PrefixKvCacheManager::capture_snapshot(
     int32_t seq_id,
     const std::string& task_hash,
-    const std::string& label,
-    bool pinned
+    const std::string& label
 ) {
     if (!enable_prefix_snapshots_) {
         return;
@@ -128,14 +128,8 @@ void PrefixKvCacheManager::capture_snapshot(
         return;
     }
     const std::string phash = hash_tokens(slot.tokens);
-    const double now_w = now_wall_s();
-    ++access_seq_;
     if (auto it = snapshots_.find(phash); it != snapshots_.end()) {
-        it->second.last_used_at = now_w;
-        it->second.last_used_seq = access_seq_;
-        if (pinned && pruning_.pin_task_root) {
-            it->second.pinned = true;
-        }
+        it->second.usage.touch(access_seq_, now_wall_s(), now_mono_s());
         return;
     }
     auto blob = ctx_->state_seq_save_blob(seq_id, LLAMA_STATE_SEQ_FLAGS_NONE, storage_);
@@ -144,9 +138,9 @@ void PrefixKvCacheManager::capture_snapshot(
     }
     ++insert_order_;
     snapshots_[phash] = SnapshotEntry{
-        phash, task_hash, label, slot.tokens, std::move(blob), 0, now_w, now_w,
-        access_seq_, insert_order_, pinned && pruning_.pin_task_root
+        phash, task_hash, label, slot.tokens, std::move(blob), insert_order_, {}
     };
+    snapshots_[phash].usage.touch(access_seq_, now_wall_s(), now_mono_s());
     ++snapshots_stored_;
 }
 
@@ -206,6 +200,8 @@ PrefillResult PrefixKvCacheManager::prefill(
         slot.tokens.clear();
         discard_checkpoints_after(0);
     } else {
+        ++access_seq_;
+        const double now_m = now_mono_s();
         const size_t max_lcp = std::min(slot.tokens.size(), tokens.size());
         size_t lcp = 0;
         while (lcp < max_lcp && slot.tokens[lcp] == tokens[lcp]) {
@@ -215,6 +211,14 @@ PrefillResult PrefixKvCacheManager::prefill(
             --lcp; // keep at least 1 token to decode for output logits
         }
 
+        // The live slot and every remaining checkpoint share the same prefix.
+        const SlotCheckpoint* best_ck = nullptr;
+        for (auto& c : slot.checkpoints) {
+            if (c.n_tokens <= 0 || c.n_tokens > static_cast<int32_t>(lcp)) continue;
+            if (c.prefix_hash != hash_tokens({tokens.begin(), tokens.begin() + c.n_tokens})) continue;
+            c.usage.touch(access_seq_, now_w, now_m);
+            best_ck = &c;
+        }
         if (lcp > 0 && lcp < slot.tokens.size()) {
             if (ctx_->kv_seq_rm(seq_id, static_cast<int32_t>(lcp), -1)) {
                 slot.tokens.resize(lcp);
@@ -222,15 +226,6 @@ PrefillResult PrefixKvCacheManager::prefill(
                 discard_checkpoints_after(matched);
             } else {
                 // Rollback via partial checkpoint whose prefix_hash matches tokens[0..n_tokens)
-                const SlotCheckpoint* best_ck = nullptr;
-                for (const auto& c : slot.checkpoints) {
-                    if (c.n_tokens > 0 && c.n_tokens <= static_cast<int32_t>(lcp)) {
-                        std::vector<int32_t> pref(tokens.begin(), tokens.begin() + c.n_tokens);
-                        if (c.prefix_hash == hash_tokens(pref)) {
-                            best_ck = &c;
-                        }
-                    }
-                }
                 if (best_ck && best_ck->blob) {
                     const auto t_r = steady_clock_t::now();
                     ctx_->state_seq_load_blob(seq_id, *best_ck->blob, best_ck->flags);
@@ -261,9 +256,10 @@ PrefillResult PrefixKvCacheManager::prefill(
             SnapshotEntry* best_snap = nullptr;
             for (auto& [_, snap] : snapshots_) {
                 const int32_t sn = static_cast<int32_t>(snap.tokens.size());
-                if (sn > matched && sn < n_total &&
+                if (sn < n_total &&
                     std::equal(snap.tokens.begin(), snap.tokens.end(), tokens.begin())) {
-                    if (!best_snap || sn > static_cast<int32_t>(best_snap->tokens.size())) {
+                    snap.usage.touch(access_seq_, now_w, now_m);
+                    if (sn > matched && (!best_snap || sn > static_cast<int32_t>(best_snap->tokens.size()))) {
                         best_snap = &snap;
                     }
                 }
@@ -276,17 +272,13 @@ PrefillResult PrefixKvCacheManager::prefill(
                 slot.tokens = best_snap->tokens;
                 matched = static_cast<int32_t>(best_snap->tokens.size());
                 discard_checkpoints_after(0);
-                ++best_snap->reuse_count;
-                best_snap->last_used_at = now_w;
-                ++access_seq_;
-                best_snap->last_used_seq = access_seq_;
                 ++snapshots_restored_;
             }
         }
     }
 
     // Decode uncached suffix [matched .. n_total)
-    const int32_t pinned_end = (!prompt.segments.empty() && prompt.segments[0].pinned)
+    const int32_t first_end = (!prompt.segments.empty() && prompt.segments[0].cacheable)
         ? static_cast<int32_t>(prompt.segments[0].tokens.size())
         : 0;
     int32_t pos = matched;
@@ -326,18 +318,18 @@ PrefillResult PrefixKvCacheManager::prefill(
         return true;
     };
 
-    if (use_cache && pinned_end > pos && pinned_end < n_total) {
-        if (!decode_range(pinned_end, false)) {
+    if (use_cache && first_end > pos && first_end < n_total) {
+        if (!decode_range(first_end, false)) {
             return res;
         }
-        capture_checkpoint(seq_id, true);
-        capture_snapshot(seq_id, prompt.task_hash, "task_root", true);
+        capture_checkpoint(seq_id);
+        capture_snapshot(seq_id, prompt.task_hash, "task_root");
     }
     if (!decode_range(n_total, true)) {
         return res;
     }
     if (use_cache) {
-        capture_checkpoint(seq_id, false);
+        capture_checkpoint(seq_id);
     }
 
     res.cached_tokens = matched;
@@ -368,11 +360,13 @@ PruneResult PrefixKvCacheManager::prune(
     std::optional<uint64_t> target_bytes,
     std::optional<uint64_t> max_entries,
     const std::string& task_hash,
-    bool include_pinned
+    bool /*include_pinned*/
 ) {
     const auto t0 = steady_clock_t::now();
-    const uint64_t lim_b = target_bytes.value_or(pruning_.max_bytes);
-    const uint64_t lim_e = max_entries.value_or(pruning_.max_entries);
+    if (!target_bytes && !max_entries) {
+        if (pruning_.max_bytes) target_bytes = pruning_.max_bytes;
+        if (pruning_.max_entries) max_entries = pruning_.max_entries;
+    }
     uint64_t cur_e = snapshots_.size();
     uint64_t cur_b = 0;
     for (const auto& [_, s] : snapshots_) {
@@ -381,19 +375,19 @@ PruneResult PrefixKvCacheManager::prune(
     PruneResult res;
     res.remaining_entries = static_cast<int32_t>(cur_e);
     res.remaining_bytes = cur_b;
-    if ((lim_b == 0 || cur_b <= lim_b) && (lim_e == 0 || cur_e <= lim_e)) {
+    if ((!target_bytes || cur_b <= *target_bytes) && (!max_entries || cur_e <= *max_entries)) {
         res.prune_ms = elapsed_ms(t0);
         return res;
     }
-    std::vector<std::pair<int64_t, std::string>> cands;
+    const auto now = now_mono_s();
+    std::vector<std::pair<double, std::string>> cands;
     for (const auto& [k, s] : snapshots_) {
         if (!task_hash.empty() && s.task_hash != task_hash) continue;
-        if (s.pinned && !include_pinned) continue;
-        cands.emplace_back(s.last_used_seq, k);
+        cands.emplace_back(s.usage.score(pruning_, access_seq_, now), k);
     }
     std::sort(cands.begin(), cands.end());
     for (const auto& [_, k] : cands) {
-        if ((lim_b == 0 || cur_b <= lim_b) && (lim_e == 0 || cur_e <= lim_e)) {
+        if ((!target_bytes || cur_b <= *target_bytes) && (!max_entries || cur_e <= *max_entries)) {
             break;
         }
         auto it = snapshots_.find(k);

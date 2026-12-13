@@ -114,7 +114,7 @@ def test_split_tokens_segments_and_reuses_turns(tmp_path: Path) -> None:
     blocks1 = status1["blocks"]
     # Should have split into multiple blocks: system + user1 + [/U] + user2 (+ [/U])
     assert len(blocks1) >= 3
-    assert blocks1[0]["pinned"] is True
+    assert not any(block["pinned"] for block in blocks1)
 
     # Follow-up with same system + first user message, different second user message:
     # must reuse the cached system and first user blocks.
@@ -162,3 +162,74 @@ def test_model_profiles_ministral_catalog_entry() -> None:
         split_tokens = entry.get("split_tokens")
         assert isinstance(split_tokens, list) and len(split_tokens) >= 2
         assert all(isinstance(tok, str) and tok for tok in split_tokens)
+
+
+@pytest.mark.parametrize("role", ["system", "user"])
+def test_native_task_identity_survives_tool_template_changes(tmp_path: Path, role: str) -> None:
+    from covas_inference.prompt.types import hash_message
+
+    # The first rendered segment depends only on tools. A changed task must
+    # still be isolated even when the entire rendered prompt is identical.
+    engine = _make_engine(
+        tmp_path,
+        "tool_task",
+        {
+            "chat_template": (
+                "{% if tools %}tools{% else %}plain{% endif %}"
+                "[U]{{ messages[-1].content }}[/U]reply"
+            ),
+            "split_tokens": ["[U]", "[/U]"],
+            "kv_cache_pin_task_root": True,
+        },
+    )
+
+    def run(text: str, tools: bool) -> int:
+        body = {
+            "messages": [
+                {"role": role, "content": text},
+                {"role": "user", "content": "shared turn"},
+            ],
+            "temperature": 0.0,
+            "max_tokens": 1,
+        }
+        if tools:
+            body["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ]
+        return json.loads(engine.chat_json(json.dumps(body)))["usage"]["prompt_tokens_details"][
+            "cached_tokens"
+        ]
+
+    assert run("Pilöt", False) == 0
+    first = json.loads(engine.kv_status_json())["blocks"]
+    assert run("Pilöt", True) > 0
+    state = json.loads(engine.kv_status_json())
+    assert len(state["blocks"]) > len(first)
+    assert state["task_count"] == 1
+    assert {block["task_hash"] for block in state["blocks"]} == {hash_message(role, "Pilöt")}
+    assert not any(block["pinned"] for block in state["blocks"])
+    assert run("Other", True) == 0
+    assert json.loads(engine.kv_status_json())["task_count"] == 2
+    pruned = json.loads(
+        engine.kv_prune_json(
+            json.dumps(
+                {
+                    "max_entries": 0,
+                    "task_hash": hash_message(role, "Pilöt"),
+                }
+            )
+        )
+    )
+    assert pruned["evicted_entries"] == len(state["blocks"])
+    assert json.loads(engine.kv_status_json())["task_count"] == 1
+    assert run("Pilöt", False) == 0
+    restored = json.loads(engine.kv_status_json())["blocks"]
+    assert all(
+        b["reuse_count"] > 0 for b in restored if b["task_hash"] == hash_message(role, "Pilöt")
+    )

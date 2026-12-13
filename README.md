@@ -93,10 +93,11 @@ Subclass or implement the `PromptPipeline` (`covas_inference.prompt`) and `KvCac
 ### Per-Task Re-RoPE KV Cache (`ReRopeKvCacheManager`, default)
 
 Designed for global-attention and full-SWA RoPE models (such as Gemma 4, Nemotron 3.5 Bolt, and Qwen3) while remaining KV-cache format agnostic (`q8_0` default, `f16`, `q4_0`, etc.):
-- **Task isolation & attention-sink protection**: Requests are grouped by the canonical SHA-256 hash of their first segment (`task_hash`). Chunks cached at `pos = 0` are pinned by default (`--kv-cache-pin-task-root`) and are **never** Re-RoPE shifted away from `pos = 0` (nor are `pos > 0` chunks shifted onto `pos = 0`), protecting early attention-sink KV states.
+- **Task identity** comes from the original system message, falling back to the first message when the system role is absent. The canonical SHA-256 digest covers role and text. Tools and chat templates can change individual chunks while the task stays the same.
+- **Attention sinks** require an original position-zero chunk at position zero. A chunk from position zero can move forward. Reuse always requires matching chunk tokens.
 - **Chunked message & tool snapshots in host RAM**: Long cacheable messages are split into `max_tokens_per_chunk` chunks (default `256`), and tool declarations (both JSON `<tools>` and Gemma 4 `<|tool>declaration:...<tool|>`) are split into individual `tool_def` chunks. Snapshots live in host RAM while GPU VRAM only holds the active sequence.
 - **Single-pass delta Re-RoPE + mid-prompt SWA pre-capture**: Hits are restored from host RAM into a staging slot, shifted once by `target_pos - base_pos` via `kv_seq_add` (skipped when `delta == 0`), and copied into the active sequence. On SWA models (`n_swa > 0`), newly decoded mid-prompt chunks are pre-captured immediately after decode before later positions advance past the SWA window.
-- **Size-pressure pruning**: Configured via `--kv-cache-max-mb`, `--kv-cache-max-bytes`, or `--kv-cache-max-entries` (default low-watermark `--kv-cache-target-ratio 0.95`). Eviction separates stale entries absent from their task's latest turn (`tier0_dead`) from active entries (`tier0_live`), tracks ghost frequency (`_ghost_freq`) to avoid one-shot thrashing, and supports manual pruning via `POST /v1/kv/prune`.
+- **Global eviction** ranks incoming and resident chunks and recurrent checkpoints together under the configured byte and entry limits. Priority decays with elapsed time and requests since last use, and rises with reuse per lifetime window. No task has a reservation or pinned root. Up to 4,096 evicted or rejected entries retain history so repeated requests can earn admission. Manual pruning is available via `POST /v1/kv/prune`.
 - **Telemetry**: `GET /v1/kv/status`, `GET /v1/metrics`, and SSE endpoints (`/v1/metrics/stream`, `/v1/logs/stream`) report per-task hit rates, TTFB/PP/TG timings, cache pressure, ordered cache blocks, and eviction volume.
 
 ### Hybrid Re-RoPE + Split-Restore KV Cache (`HybridReRopeKvCacheManager`)
@@ -104,7 +105,7 @@ Designed for global-attention and full-SWA RoPE models (such as Gemma 4, Nemotro
 Automatically selected for shiftable hybrid attention + recurrent models (e.g. **Qwen3.5** with 24 Gated DeltaNet + 8 Full-Attention layers) under `--kv-cache-mode auto` or `rerope`:
 - **Split `ATTN_ONLY` + `PARTIAL_ONLY` serialization**: Full-attention KV chunks (`STATE_SEQ_FLAG_ATTN_ONLY`, only `17.0 KiB/tok` on Qwen3.5-9B at `q8_0`) are cached and M-RoPE position-shifted independently of the fixed-size recurrent state (`STATE_SEQ_FLAG_PARTIAL_ONLY`, `~50.3 MiB` on Qwen3.5-9B).
 - **Runtime impulse-response decay probe**: On startup (when `replay_window` is not explicitly set), measures the model's empirical recurrent memory decay (`W_replay`) with zero model-specific tensor names.
-- **Arbitrary edit handling**: Handles pure appends, early-prompt edits (e.g. COVAS live ship status in `message[1]`), mid-prompt edits, and scattered edits by restoring shifted full-attention chunks + the latest valid recurrent checkpoint past the decay window, then decoding only the remaining uncached tail.
+- **Checkpoint reuse** validates the ordered prefix or a matching suffix at least `W_replay` tokens long after the last edit. The latest usable checkpoint serves the request. Each usable checkpoint gets credit once per request, including earlier matches. Long prefills can also save a fallback checkpoint at least `max(512, W_replay)` tokens before the final cacheable boundary.
 
 ### Prefix KV Cache (`PrefixKvCacheManager`)
 
@@ -153,7 +154,7 @@ Benchmarked on **AMD RX 6700 XT (12 GiB VRAM, Vulkan)** + **Ryzen 9 5900X (31 Gi
 
 - **Default `q8_0` KV cache (`--type-k q8_0 --type-v q8_0`)**: Keeps active GPU VRAM, host-RAM/VRAM Re-RoPE cache storage (`512 MiB` holds **~17,600 tokens** on Gemma 4 E4B / Nemotron 3.5 Bolt E4B), and PCIe restore traffic lean with practically lossless quality.
 - **Host-RAM restore speed**: Restoring ~4,800 cached tokens from host RAM over PCIe 4.0 takes `~37–72 ms` (+ `~6 ms` Re-RoPE) vs `~2,000+ ms` to recompute — a **20×–50×** prefill speedup while keeping GPU VRAM free for larger weights/context.
-- **Gemma 4 / Nemotron 3.5 Bolt unified caching**: Splitting `<|tool>declaration:name{...}<tool|>` + aligning the `<turn|>\n` system footer unifies 0-tool and 32-tool turns under a single `task_hash` (cutting cache duplication in half and jumping turn-2 `1-open.json` from `0%` → `46.6%` hit and turn-5 `4-toolres.json` from `0%` → `75.7%` hit). Mid-prompt SWA pre-capture prevents `n_swa=512` overwrites during later prompt/TG decode.
+- **Gemma 4 / Nemotron 3.5 Bolt** split tool declarations and the system footer into reusable chunks. Mid-prompt SWA capture preserves earlier chunks before the sliding window advances.
 
 ## Testing & Benchmarking
 

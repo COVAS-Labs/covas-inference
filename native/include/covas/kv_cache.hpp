@@ -28,7 +28,7 @@ struct CachePruningConfig {
     double recency_half_life_seconds = 300.0;
     int32_t recency_half_life_requests = 32;
     double min_age_seconds = 0.0;
-    bool pin_task_root = true;
+    bool pin_task_root = false; // Legacy setting, retained for source compatibility.
 };
 
 struct SegmentCacheEvent {
@@ -54,6 +54,13 @@ struct NewSegmentRef {
     int32_t end_pos = 0;
 };
 
+struct PendingCheckpoint {
+    std::string key;
+    std::vector<std::string> chunk_hashes;
+    int32_t end_pos;
+    std::shared_ptr<StateBlob> blob;
+};
+
 struct PrefillResult {
     int32_t seq_id = 0;
     int32_t prompt_tokens = 0;
@@ -66,6 +73,7 @@ struct PrefillResult {
     int32_t cache_misses = 0;
     bool aborted = false;
     std::vector<NewSegmentRef> new_segments;
+    std::vector<PendingCheckpoint> checkpoints;
     std::unordered_map<std::string, std::shared_ptr<StateBlob>> pre_serialized_kv;
     std::vector<SegmentCacheEvent> segments;
     double cache_restore_ms = 0.0;
@@ -138,28 +146,24 @@ public:
     virtual std::string stats_json() const = 0;
 };
 
-/// Per-task message/chunk Re-RoPE KV cache with pos=0 sink guard, SWA pre-capture,
-/// RAM/VRAM StateBlob storage, and retention-score + ghost-frequency pruning.
-class COVAS_API ReRopeKvCacheManager : public IKvCacheManager {
+/// Value is based on time and requests since last use, and uses per lifetime window.
+struct CacheUsage {
+    int32_t reuse_count = 0;
+    double first_inserted_at = 0;
+    double last_used_at = 0;
+    double first_inserted_mono = 0;
+    double last_used_mono = 0;
+    int64_t first_inserted_seq = 0;
+    int64_t last_used_seq = 0;
+
+    void touch(int64_t seq, double wall, double mono);
+    double score(const CachePruningConfig& config, int64_t seq, double mono) const;
+};
+
+/// Shared admission, eviction and blob accounting for both chunked cache modes.
+class COVAS_API ChunkKvCacheManager : public IKvCacheManager {
 public:
-    ReRopeKvCacheManager(
-        std::shared_ptr<Context> ctx,
-        CachePruningConfig pruning = {},
-        int32_t max_tokens_per_chunk = 256,
-        std::string storage = "ram"
-    );
-    ~ReRopeKvCacheManager() override;
-
-    std::string mode_name() const override { return "rerope"; }
-
-    PrefillResult prefill(
-        const CompiledPrompt& prompt,
-        int32_t seq_id = 0,
-        bool use_cache = true,
-        const std::atomic<bool>* cancel_flag = nullptr,
-        const EventCallback& on_event = nullptr
-    ) override;
-
+    ~ChunkKvCacheManager() override;
     void commit_tokens(int32_t seq_id, const std::vector<int32_t>& new_tokens) override;
 
     FinalizeResult finalize_request(
@@ -181,41 +185,34 @@ public:
 
     std::string stats_json() const override;
 
-private:
+protected:
+    ChunkKvCacheManager(std::shared_ptr<Context> ctx, CachePruningConfig pruning,
+                        int32_t max_tokens_per_chunk, std::string storage, bool hybrid);
+
     struct Entry {
         std::string msg_hash;
         std::string name;
         std::string role;
         std::vector<int32_t> tokens;
         std::shared_ptr<StateBlob> blob;
-        int32_t base_pos = 0;
-        int32_t reuse_count = 0;
-        double first_inserted_at = 0.0;
-        double last_used_at = 0.0;
-        double first_inserted_mono = 0.0;
-        double last_used_mono = 0.0;
-        int64_t first_inserted_seq = 0;
-        int64_t last_used_seq = 0;
-        int64_t last_used_task_req = 0;
-        bool pinned = false;
+        int32_t base_pos = 0; // Start for attention chunks, end for recurrent state.
+        std::vector<std::string> chunk_hashes; // Ordered history for recurrent state only.
+        CacheUsage usage;
         int64_t insert_order = 0;
+
+        bool is_checkpoint() const { return !chunk_hashes.empty(); }
+        bool matches(const PromptSegment& segment, int32_t pos) const {
+            return (pos != 0 || base_pos == 0) && tokens == segment.tokens;
+        }
     };
 
-    struct TaskCache {
-        std::string task_hash;
-        std::unordered_map<std::string, Entry> entries;
-        int64_t request_count = 0;
-        uint64_t total_prompt_tokens = 0;
-        uint64_t total_cached_tokens = 0;
-        double first_inserted_at = 0.0;
-        double last_used_at = 0.0;
-        uint64_t evicted_entries = 0;
-        uint64_t evicted_bytes = 0;
-    };
-
+    using Entries = std::unordered_map<std::string, Entry>;
     std::vector<PromptSegment> effective_segments(const CompiledPrompt& prompt) const;
-    double retention_score(const Entry& e, const std::string& task_hash, double now_mono) const;
     std::pair<uint64_t, uint64_t> total_usage() const;
+    PruneResult make_room(std::optional<uint64_t> bytes, std::optional<uint64_t> entries,
+                          const std::string& task_filter,
+                          const std::string& incoming_task, std::vector<Entry>& pending);
+    void trim_ghosts();
     double pressure_for(uint64_t entries, uint64_t bytes, uint64_t max_b, uint64_t max_e) const;
     int32_t decode_chunked(
         const std::vector<int32_t>& tokens,
@@ -236,23 +233,14 @@ private:
     std::string storage_ = "ram";
     int32_t n_swa_ = 0;
 
-    struct GhostEntry {
-        int32_t reuse_count = 0;
-        double first_inserted_at = 0.0;
-        double last_used_at = 0.0;
-        double first_inserted_mono = 0.0;
-        double last_used_mono = 0.0;
-        int64_t first_inserted_seq = 0;
-        int64_t last_used_seq = 0;
-        int32_t eviction_count = 0;
-    };
+    bool hybrid_;
+    std::optional<int32_t> replay_window_;
+    std::map<int32_t, double> probe_curve_;
+    uint64_t split_restores_ = 0;
+    uint64_t exact_prefix_restores_ = 0;
+    std::unordered_map<std::string, Entries> tasks_;
+    std::unordered_map<std::string, CacheUsage> ghosts_;
     static constexpr size_t kMaxGhostEntries = 4096;
-
-    void record_ghost(const std::string& task_hash, const Entry& e);
-    void trim_ghosts();
-
-    std::unordered_map<std::string, TaskCache> tasks_;
-    std::unordered_map<std::string, GhostEntry> ghosts_;
     uint64_t requests_prepared_ = 0;
     uint64_t total_prompt_tokens_ = 0;
     uint64_t total_cached_tokens_ = 0;
@@ -263,8 +251,27 @@ private:
     uint64_t prune_count_ = 0;
 };
 
-/// Hybrid Attention Re-RoPE (`ATTN_ONLY`) + Recurrent Split-Restore (`PARTIAL_ONLY`) KV cache.
-class COVAS_API HybridReRopeKvCacheManager : public IKvCacheManager {
+class COVAS_API ReRopeKvCacheManager : public ChunkKvCacheManager {
+public:
+    ReRopeKvCacheManager(
+        std::shared_ptr<Context> ctx,
+        CachePruningConfig pruning = {},
+        int32_t max_tokens_per_chunk = 256,
+        std::string storage = "ram"
+    );
+
+    std::string mode_name() const override { return "rerope"; }
+
+    PrefillResult prefill(
+        const CompiledPrompt& prompt,
+        int32_t seq_id = 0,
+        bool use_cache = true,
+        const std::atomic<bool>* cancel_flag = nullptr,
+        const EventCallback& on_event = nullptr
+    ) override;
+};
+
+class COVAS_API HybridReRopeKvCacheManager : public ChunkKvCacheManager {
 public:
     HybridReRopeKvCacheManager(
         std::shared_ptr<Context> ctx,
@@ -276,7 +283,6 @@ public:
         double decay_threshold = 0.20,
         int32_t max_recr_checkpoints_per_task = 8
     );
-    ~HybridReRopeKvCacheManager() override;
 
     std::string mode_name() const override { return "hybrid_rerope"; }
     int32_t replay_window();
@@ -289,132 +295,10 @@ public:
         const EventCallback& on_event = nullptr
     ) override;
 
-    void commit_tokens(int32_t seq_id, const std::vector<int32_t>& new_tokens) override;
-
-    FinalizeResult finalize_request(
-        const PrefillResult& result,
-        const EventCallback& on_event = nullptr
-    ) override;
-
-    PruneResult prune(
-        std::optional<uint64_t> target_bytes = std::nullopt,
-        std::optional<uint64_t> max_entries = std::nullopt,
-        const std::string& task_hash = "",
-        bool include_pinned = false
-    ) override;
-
-    void clear(
-        std::optional<int32_t> seq_id = std::nullopt,
-        const std::string& task_hash = ""
-    ) override;
-
-    std::string stats_json() const override;
-
 private:
-    struct Entry {
-        std::string msg_hash;
-        std::string name;
-        std::string role;
-        std::vector<int32_t> tokens;
-        std::shared_ptr<StateBlob> blob;
-        int32_t base_pos = 0;
-        int32_t reuse_count = 0;
-        double first_inserted_at = 0.0;
-        double last_used_at = 0.0;
-        double first_inserted_mono = 0.0;
-        int64_t last_used_seq = 0;
-        int64_t last_used_task_req = 0;
-        bool pinned = false;
-        int64_t insert_order = 0;
-    };
-
-    struct RecrCheckpoint {
-        std::string anchor_hash;
-        std::string prefix_hash;
-        std::vector<std::string> chunk_hashes;
-        int32_t base_pos_end = 0;
-        std::shared_ptr<StateBlob> blob;
-        bool pinned = false;
-        int64_t last_used_seq = 0;
-    };
-
-    struct TaskCache {
-        std::string task_hash;
-        std::unordered_map<std::string, Entry> entries;
-        int64_t request_count = 0;
-        uint64_t total_prompt_tokens = 0;
-        uint64_t total_cached_tokens = 0;
-        uint64_t evicted_entries = 0;
-        uint64_t evicted_bytes = 0;
-    };
-
-    std::vector<PromptSegment> effective_segments(const CompiledPrompt& prompt) const;
-    std::pair<uint64_t, uint64_t> total_usage() const;
-    void store_recr_checkpoint(
-        const std::string& task_hash,
-        const std::string& anchor_hash,
-        const std::string& prefix_hash,
-        std::vector<std::string> chunk_hashes,
-        int32_t base_pos_end,
-        std::shared_ptr<StateBlob> blob,
-        bool pinned
-    );
-    void restore_shifted_recr(
-        int32_t seq_id,
-        int32_t staging_seq,
-        const RecrCheckpoint& ckpt,
-        int32_t target_pos_end
-    );
-    int32_t decode_chunked(
-        const std::vector<int32_t>& tokens,
-        int32_t start_pos,
-        int32_t seq_id,
-        bool output_last_logits,
-        const std::atomic<bool>* cancel_flag,
-        double& decode_ms_out,
-        const EventCallback& on_event,
-        const std::string& task_tag,
-        int32_t pp_done_before,
-        int32_t pp_total
-    );
-
-    std::shared_ptr<Context> ctx_;
-    CachePruningConfig pruning_;
-    int32_t max_tokens_per_chunk_ = 256;
-    std::string storage_ = "ram";
-    std::optional<int32_t> replay_window_;
-    std::map<int32_t, double> probe_curve_;
-    double decay_threshold_ = 0.20;
-    int32_t max_recr_checkpoints_per_task_ = 8;
-
-    struct GhostEntry {
-        int32_t reuse_count = 0;
-        double first_inserted_at = 0.0;
-        double last_used_at = 0.0;
-        double first_inserted_mono = 0.0;
-        double last_used_mono = 0.0;
-        int64_t first_inserted_seq = 0;
-        int64_t last_used_seq = 0;
-        int32_t eviction_count = 0;
-    };
-    static constexpr size_t kMaxGhostEntries = 4096;
-
-    void record_ghost(const std::string& task_hash, const Entry& e);
-    void trim_ghosts();
-
-    std::unordered_map<std::string, TaskCache> tasks_;
-    std::unordered_map<std::string, std::unordered_map<std::string, RecrCheckpoint>> recr_ckpts_;
-    std::unordered_map<std::string, GhostEntry> ghosts_;
-    uint64_t requests_prepared_ = 0;
-    uint64_t total_prompt_tokens_ = 0;
-    uint64_t total_cached_tokens_ = 0;
-    int64_t access_seq_ = 0;
-    int64_t insert_order_ = 0;
-    uint64_t total_evicted_entries_ = 0;
-    uint64_t total_evicted_bytes_ = 0;
-    uint64_t prune_count_ = 0;
-    uint64_t split_restores_ = 0;
-    uint64_t exact_prefix_restores_ = 0;
+    void restore_shifted_recr(int32_t seq_id, int32_t staging_seq, const Entry& ckpt,
+                              int32_t target_pos_end);
+    double decay_threshold_;
 };
 
 /// Longest-common-prefix KV cache with SWA/recurrent partial checkpoints and prefix snapshots.
@@ -469,7 +353,7 @@ private:
         std::string prefix_hash;
         std::shared_ptr<StateBlob> blob;
         uint32_t flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
-        bool pinned = false;
+        CacheUsage usage;
     };
 
     struct SlotState {
@@ -486,16 +370,12 @@ private:
         std::string label;
         std::vector<int32_t> tokens;
         std::shared_ptr<StateBlob> blob;
-        int32_t reuse_count = 0;
-        double first_inserted_at = 0.0;
-        double last_used_at = 0.0;
-        int64_t last_used_seq = 0;
         int64_t insert_order = 0;
-        bool pinned = false;
+        CacheUsage usage;
     };
 
-    void capture_checkpoint(int32_t seq_id, bool pinned);
-    void capture_snapshot(int32_t seq_id, const std::string& task_hash, const std::string& label, bool pinned);
+    void capture_checkpoint(int32_t seq_id);
+    void capture_snapshot(int32_t seq_id, const std::string& task_hash, const std::string& label);
 
     std::shared_ptr<Context> ctx_;
     CachePruningConfig pruning_;

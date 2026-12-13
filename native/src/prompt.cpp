@@ -383,7 +383,7 @@ bool PromptPipeline::split_tools_segment(
         std::move(preamble_tokens),
         hash_message("system", preamble_text),
         true,
-        true,
+        false,
     });
     for (size_t i = 0; i < tools.size(); ++i) {
         out.push_back(PromptSegment{
@@ -449,7 +449,7 @@ bool PromptPipeline::split_gemma4_system_footer(
         std::move(preamble_tokens),
         hash_message("system", preamble_text),
         true,
-        true,
+        false,
     });
     out.push_back(PromptSegment{
         "system_footer",
@@ -478,7 +478,7 @@ std::vector<PromptSegment> PromptPipeline::segment_chat_session(
             full_tokens,
             config.add_generation_prompt ? "" : hash_message("system", formatted_text),
             !config.add_generation_prompt,
-            !config.add_generation_prompt,
+            false,
         }};
     }
 
@@ -602,7 +602,6 @@ std::vector<PromptSegment> PromptPipeline::segment_chat_session(
                 tools_split_done = true;
                 for (size_t si = 0; si < split_segs.size(); ++si) {
                     if (idx > 0 && si == 0) {
-                        split_segs[si].pinned = false;
                         split_segs[si].name = "tools_header";
                     }
                     segments.push_back(std::move(split_segs[si]));
@@ -627,7 +626,7 @@ std::vector<PromptSegment> PromptPipeline::segment_chat_session(
             std::move(seg_toks),
             hash_message(r.role, seg_text),
             true,
-            idx == 0,
+            false,
         });
     }
 
@@ -647,6 +646,18 @@ std::vector<PromptSegment> PromptPipeline::segment_chat_session(
 }
 
 CompiledPrompt PromptPipeline::compile_chat(const ChatSessionConfig& config) const {
+    // Match Python's canonical message digest. Template output and tools only
+    // affect the contents of individual chunks, never the task namespace.
+    const auto system = std::find_if(config.messages.begin(), config.messages.end(),
+        [](const ChatMessage& msg) { return msg.role == "system"; });
+    std::string task_hash;
+    if (!config.messages.empty()) {
+        const auto& msg = system != config.messages.end() ? *system : config.messages.front();
+        task_hash = sha256_hex(json{{"role", msg.role}, {"content", msg.content}}.dump());
+    } else {
+        task_hash = sha256_hex("[]");
+    }
+
     ChatSessionConfig cfg = config;
     if (cfg.custom_template.empty()) {
         cfg.custom_template = default_chat_template_;
@@ -672,13 +683,6 @@ CompiledPrompt PromptPipeline::compile_chat(const ChatSessionConfig& config) con
     const bool add_special = should_add_special(formatted);
     auto tokens = model_->tokenize(formatted, add_special, true);
     auto segments = segment_chat_session(*session, cfg, formatted, tokens, add_special);
-
-    std::string task_hash;
-    if (!segments.empty() && !segments[0].content_hash.empty()) {
-        task_hash = segments[0].content_hash;
-    } else if (!cfg.messages.empty()) {
-        task_hash = hash_message(cfg.messages[0].role, cfg.messages[0].content);
-    }
 
     CompiledPrompt out;
     out.formatted_text = formatted;
@@ -709,7 +713,7 @@ CompiledPrompt PromptPipeline::compile_text(const std::string& prompt, bool add_
         std::move(tokens),
         h,
         true,
-        true,
+        false,
     });
     out.mode = "text";
     out.template_name = "raw";

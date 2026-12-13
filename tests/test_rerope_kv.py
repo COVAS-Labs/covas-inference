@@ -222,7 +222,7 @@ def test_rerope_duplicate_message_in_prompt(tmp_path: Path) -> None:
     mgr.finalize_request(r2)
 
     entries = {e["msg_hash"]: e for e in mgr.stats()["tasks"][compiled.task_hash]["entries"]}
-    assert entries[hash_message(dup_msg["role"], dup_msg["content"])]["reuse_count"] == 2
+    assert entries[hash_message(dup_msg["role"], dup_msg["content"])]["reuse_count"] == 1
 
 
 def test_rerope_task_isolation_and_clear(tmp_path: Path) -> None:
@@ -501,12 +501,23 @@ def test_rerope_pruning_reuse_density_breaks_same_recency_ties(tmp_path: Path) -
     fin = mgr.finalize_request(
         mgr.prefill(pipeline.compile_chat([sys_msg, msg_trigger]), seq_id=0)
     )
-    assert fin.evicted_entries == 1
+    # One sighting loses to both proven entries. A second sighting inherits the
+    # rejected entry's history and displaces the less frequently reused chunk.
+    assert fin.evicted_entries == fin.stored_entries == 0
+    assert mgr.stats()["ghost_entries"] == 1
+    clock.advance(1.0)
+    fin = mgr.finalize_request(
+        mgr.prefill(pipeline.compile_chat([sys_msg, msg_trigger]), seq_id=0)
+    )
+    assert fin.evicted_entries == fin.stored_entries == 1
+    trigger = task_entries[hash_message(msg_trigger["role"], msg_trigger["content"])]
+    assert trigger.reuse_count == 1
+    assert trigger.first_inserted_mono < trigger.last_used_mono
     assert hash_message(msg_old["role"], msg_old["content"]) not in task_entries
     assert hash_message(msg_young["role"], msg_young["content"]) in task_entries
 
 
-def test_rerope_watermark_protection_pinning_min_age_oversized_and_manual_prune(
+def test_rerope_global_budget_oversized_and_manual_prune(
     tmp_path: Path,
 ) -> None:
     gguf_path = write_tiny_llama_gguf(tmp_path / "tiny-policy.gguf")
@@ -528,7 +539,7 @@ def test_rerope_watermark_protection_pinning_min_age_oversized_and_manual_prune(
     with pytest.raises(ValueError, match="cannot both be 0"):
         CachePruningConfig(recency_weight=0.0, frequency_weight=0.0)
 
-    # 2. Watermark hysteresis + active protection + pin_task_root
+    # 2. Legacy pin and watermark settings do not reserve any capacity.
     cfg = CachePruningConfig(
         max_entries=4,
         target_ratio=0.5,  # soft_entries=2, hard_entries=4
@@ -549,20 +560,15 @@ def test_rerope_watermark_protection_pinning_min_age_oversized_and_manual_prune(
 
     mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg, m1, m2, m3]), seq_id=0))
     clock.advance(2.0)
-    # 5th entry triggers pruning; m1 & m2 drain (5->3), stopping at 3 without evicting active m3/m4
     fin = mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg, m3, m4]), seq_id=0))
-    assert fin.evicted_entries == 2
-    assert fin.cache_total_entries == 3
-    kept = set(mgr._tasks[task_hash].entries.keys())
-    assert task_hash in kept
-    assert mgr._tasks[task_hash].entries[task_hash].pinned is True
+    assert fin.evicted_entries == 1
+    assert fin.cache_total_entries == 4
+    kept = mgr._tasks[task_hash].entries
+    assert kept[task_hash].pinned is False
+    assert hash_message(m1["role"], m1["content"]) not in kept
     assert hash_message(m3["role"], m3["content"]) in kept
     assert hash_message(m4["role"], m4["content"]) in kept
-
-    # Even after explicit prune(max_entries=0), pinned root survives unless include_pinned=True
-    p_unpinned = mgr.prune(max_entries=0, task_hash=task_hash)
-    assert p_unpinned.remaining_entries == 1
-    assert task_hash in mgr._tasks[task_hash].entries
+    assert mgr.prune(max_entries=2, task_hash=task_hash).remaining_entries == 2
 
     # Add second task to test isolated manual prune + empty-task cleanup
     sys2 = {"role": "system", "content": "Task two root"}
@@ -574,7 +580,9 @@ def test_rerope_watermark_protection_pinning_min_age_oversized_and_manual_prune(
     assert t2_hash not in mgr.stats()["tasks"]
     assert task_hash in mgr.stats()["tasks"]
 
-    # 3. min_age_seconds keeps young entries when already <= hard limit
+    assert mgr.prune(max_entries=0, task_hash=task_hash).remaining_entries == 0
+
+    # 3. Discard just enough state to fit the budget.
     ctx.kv_clear(False)
     age_mgr = ReRopeKvCacheManager(
         ctx,
@@ -591,7 +599,6 @@ def test_rerope_watermark_protection_pinning_min_age_oversized_and_manual_prune(
     clock.advance(100.0)
     age_mgr.finalize_request(age_mgr.prefill(pipeline.compile_chat([sys_msg, m2]), seq_id=0))
     fin_age = age_mgr.finalize_request(age_mgr.prefill(pipeline.compile_chat([m3]), seq_id=0))
-    # 4th entry added -> Tier 0 evicts old m1 (4->3); Tier 1 young sys_msg/m2 stop at hard=3
     assert fin_age.evicted_entries == 1
     assert fin_age.cache_total_entries == 3
 
@@ -753,7 +760,7 @@ def test_rerope_max_tokens_per_chunk_splitting_and_partial_reuse(
     assert settings.kv_cache_max_tokens_per_chunk == 128
 
 
-def test_rerope_eviction_prefers_task_dead_entries_over_live_cross_task_entries(
+def test_rerope_eviction_ranks_all_tasks_together(
     tmp_path: Path,
 ) -> None:
     gguf_path = write_tiny_llama_gguf(tmp_path / "tiny_task_evict.gguf", n_ctx=256)
@@ -788,8 +795,7 @@ def test_rerope_eviction_prefers_task_dead_entries_over_live_cross_task_entries(
     mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_a, a_oneshot, a_keep]), seq_id=0))
     clock.advance(1.0)
 
-    # 3. Task A runs next turn WITHOUT a_oneshot (so a_oneshot has task_idle=1 -> tier0_dead),
-    #    adding a_new (total 6 -> must evict 1). Must evict a_oneshot, keeping Task B's b_live!
+    # The oldest item is B's system message, even though A introduced the new chunk.
     fin = mgr.finalize_request(
         mgr.prefill(pipeline.compile_chat([sys_a, a_keep, a_new]), seq_id=0)
     )
@@ -797,7 +803,8 @@ def test_rerope_eviction_prefers_task_dead_entries_over_live_cross_task_entries(
     tb_hash = hash_message(sys_b["role"], sys_b["content"])
     ta_hash = hash_message(sys_a["role"], sys_a["content"])
     assert hash_message(b_live["role"], b_live["content"]) in mgr._tasks[tb_hash].entries
-    assert hash_message(a_oneshot["role"], a_oneshot["content"]) not in mgr._tasks[ta_hash].entries
+    assert tb_hash not in mgr._tasks[tb_hash].entries
+    assert hash_message(a_oneshot["role"], a_oneshot["content"]) in mgr._tasks[ta_hash].entries
 
 
 def test_find_gemma4_tool_spans() -> None:
@@ -823,7 +830,7 @@ def test_find_gemma4_tool_spans() -> None:
     assert _find_gemma4_tool_spans(text, ["fire", "wrongName"]) is None
 
 
-def test_rerope_never_shifts_pos0_attention_sink(tmp_path: Path) -> None:
+def test_rerope_never_shifts_later_chunks_into_pos0(tmp_path: Path) -> None:
     from covas_inference.prompt import PromptSegment
 
     gguf_path = write_tiny_llama_gguf(tmp_path / "tiny-pos0.gguf", n_ctx=256)
@@ -852,7 +859,7 @@ def test_rerope_never_shifts_pos0_attention_sink(tmp_path: Path) -> None:
     mgr.finalize_request(mgr.prefill(p1, seq_id=0))
 
     # Request 2: swapped order [B at pos=0, A at pos>0] under same task_hash.
-    # Neither B (base_pos>0 -> pos=0) nor A (base_pos==0 -> pos>0) may be Re-RoPE shifted!
+    # B must be recomputed at zero. A can move forward.
     p2 = CompiledPrompt(
         formatted_text="BA",
         tokens=tok_b + tok_a,
@@ -863,6 +870,9 @@ def test_rerope_never_shifts_pos0_attention_sink(tmp_path: Path) -> None:
         ],
     )
     res2 = mgr.prefill(p2, seq_id=0)
-    assert res2.cache_hits == 0
-    assert res2.cached_tokens == 0
-    assert all(s.status == "miss" for s in res2.segments)
+    assert res2.cache_hits == 1
+    assert res2.cached_tokens == len(tok_a) - 1  # Last token generates logits.
+    assert [s.status for s in res2.segments] == ["miss", "hit"]
+    assert res2.segments[1].rerope_shift == len(tok_b)
+    mgr.finalize_request(res2)
+    assert mgr._tasks["shared_task"].entries[hash_b].base_pos == 0

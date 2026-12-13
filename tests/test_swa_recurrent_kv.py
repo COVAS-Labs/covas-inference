@@ -713,3 +713,49 @@ def test_hybrid_rerope_split_restore_with_early_edit_and_shift() -> None:
     st = kv.stats()
     assert st["total_entries"] == 0
     assert st["recurrent_checkpoints"] == 0
+
+
+def test_hybrid_checkpoint_credit_and_global_budget() -> None:
+    ctx = _FakeHybridSplitContext()
+    kv = HybridReRopeKvCacheManager(
+        ctx,  # type: ignore[arg-type]
+        replay_window=8,
+        max_recr_checkpoints_per_task=2,  # Legacy cap must not limit a task.
+    )
+
+    def run(ids: list[int]) -> int:
+        segs = [
+            PromptSegment(str(i), "turn", "", [i] * 4, content_hash=str(i)) for i in ids
+        ]
+        segs.append(PromptSegment("gen", "assistant", "", [999], cacheable=False))
+        prompt = CompiledPrompt(
+            "", [t for seg in segs for t in seg.tokens], task_hash="task", segments=segs
+        )
+        result = kv.prefill(prompt)
+        kv.finalize_request(result)
+        return result.cached_tokens
+
+    for n in range(1, 13):
+        assert run(list(range(n))) == (n - 1) * 4
+    assert kv.stats()["recurrent_checkpoints"] == 12
+    entries = kv._tasks["task"].entries
+    by_end = {e.base_pos: e for e in entries.values() if e.chunk_hashes}
+    assert by_end[4].reuse_count == 11
+    assert by_end[44].reuse_count == 1
+    assert by_end[48].reuse_count == 0
+
+    # A four-token suffix is too short to use the old end checkpoint after an edit.
+    assert run([*range(10), 80, 11]) == 40
+    assert by_end[40].reuse_count == 3
+    assert by_end[48].reuse_count == 0
+    assert run(list(range(12))) == 48
+    assert by_end[48].reuse_count == 1
+    assert kv.stats()["recurrent_checkpoints"] == 13
+
+    # Checkpoints and attention chunks compete for the same global entry budget.
+    assert kv.prune(max_entries=2).remaining_entries == 2
+    assert kv.stats()["recurrent_checkpoints"] == 1
+    assert by_end[4] in entries.values()
+    assert "0" in entries
+    assert kv.prune(target_bytes=0).remaining_bytes == 0
+    assert kv.stats()["recurrent_checkpoints"] == 0

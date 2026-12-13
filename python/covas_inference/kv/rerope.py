@@ -3,7 +3,6 @@ from __future__ import annotations
 import array
 import hashlib
 import logging
-import math
 import threading
 import time
 from collections.abc import Callable
@@ -21,10 +20,8 @@ from covas_inference.kv.types import (
     SegmentCacheEvent,
     TaskKvCache,
     load_seq_state,
-    release_state,
+    retention_score,
     save_seq_state,
-    state_size_bytes,
-    state_storage,
 )
 from covas_inference.prompt.types import CompiledPrompt, PromptSegment, hash_message
 
@@ -40,10 +37,10 @@ def _hash_chunk_tokens(role: str, tokens: list[int]) -> str:
     return h.hexdigest()
 
 
-class ReRopeKvCacheManager:
+class _ChunkCache:
     """Per-task, message-level KV cache using single-pass delta RoPE shifting.
 
-    Requests are grouped into independent task caches keyed by the first message's
+    Requests are grouped into independent task caches keyed by the system or first message's
     canonical hash (`prompt.task_hash`). After a prompt is processed, every newly
     evaluated cacheable message is detached at its original position (`base_pos =
     start_pos`) without store-time RoPE rotation and stored alongside its message
@@ -52,6 +49,8 @@ class ReRopeKvCacheManager:
     entry.base_pos`) via `kv_seq_add` only when `delta != 0`, merge them into
     the active sequence, and decode only missing segments.
     """
+
+    _hybrid = False
 
     def __init__(
         self,
@@ -72,7 +71,9 @@ class ReRopeKvCacheManager:
         if ctx.n_seq_max < 2:
             raise ValueError("ReRopeKvCacheManager requires n_seq_max >= 2")
         model_info = ctx.model.info()
-        if getattr(model_info, "is_recurrent", False) or getattr(model_info, "is_hybrid", False):
+        if not self._hybrid and (
+            getattr(model_info, "is_recurrent", False) or getattr(model_info, "is_hybrid", False)
+        ):
             raise RuntimeError(
                 "ReRopeKvCacheManager does not support recurrent or hybrid models; "
                 "use PrefixKvCacheManager with checkpoint/snapshot caching instead"
@@ -84,12 +85,12 @@ class ReRopeKvCacheManager:
         self._pruning = pruning or CachePruningConfig()
         self._max_tokens_per_chunk = max_tokens_per_chunk
         self._storage: CacheStorage = storage
-        self._n_swa = int(getattr(model_info, "n_swa", 0) or 0)
+        self._n_swa = 0 if self._hybrid else int(getattr(model_info, "n_swa", 0) or 0)
         self._wall_clock = wall_clock or time.time
         self._monotonic_clock = monotonic_clock or time.monotonic
         self._tasks: dict[str, TaskKvCache] = {}
-        self._ghost_freq: dict[tuple[str, str], int] = {}
-        self._ghost_freq_cap = 16384
+        # Evicted entries retain only first-use timestamps, sequence and reuse count.
+        self._ghosts: dict[tuple[str, str], tuple[float, float, int, int]] = {}
         self._requests_prepared = 0
         self._total_prompt_tokens = 0
         self._total_cached_tokens = 0
@@ -103,9 +104,7 @@ class ReRopeKvCacheManager:
         if seq_id < 0 or seq_id >= self._ctx.n_seq_max:
             raise ValueError(f"seq_id {seq_id} out of range [0, {self._ctx.n_seq_max})")
 
-    def _get_or_create_task(
-        self, task_hash: str, now_wall: float, now_mono: float
-    ) -> TaskKvCache:
+    def _get_or_create_task(self, task_hash: str, now_wall: float, now_mono: float) -> TaskKvCache:
         task = self._tasks.get(task_hash)
         if task is None:
             task = TaskKvCache(
@@ -143,18 +142,18 @@ class ReRopeKvCacheManager:
             self._pruning.max_entries,
         )
 
-    def _record_ghost_seen(self, task_hash: str, msg_hash: str) -> int:
-        if not msg_hash:
-            return 1
-        key = (task_hash, msg_hash)
-        count = self._ghost_freq.get(key, 0) + 1
-        self._ghost_freq[key] = count
-        if len(self._ghost_freq) > self._ghost_freq_cap:
-            # Drop oldest 25% of ghost entries (insertion-ordered dict).
-            drop = self._ghost_freq_cap // 4
-            for old_key in list(self._ghost_freq.keys())[:drop]:
-                self._ghost_freq.pop(old_key, None)
-        return count
+    def _touch(self, entry: CachedMessageEntry, wall: float, mono: float) -> None:
+        if entry.last_used_seq == self._access_seq:
+            return
+        if entry.first_inserted_seq:
+            entry.reuse_count += 1
+        else:
+            entry.first_inserted_at = wall
+            entry.first_inserted_mono = mono
+            entry.first_inserted_seq = self._access_seq
+        entry.last_used_at = wall
+        entry.last_used_mono = mono
+        entry.last_used_seq = self._access_seq
 
     def entry_retention_score(
         self,
@@ -167,69 +166,11 @@ class ReRopeKvCacheManager:
         """Compute retention score balancing recent use against reuse density (higher = keep)."""
         t_now = self._monotonic_clock() if now_mono is None else now_mono
         seq_now = self._access_seq if access_seq is None else access_seq
-        cfg = self._pruning
-
-        idle_s = max(0.0, t_now - entry.last_used_mono)
-        age_s = max(0.0, t_now - entry.first_inserted_mono)
-        idle_req = max(0, seq_now - entry.last_used_seq)
-        age_req = max(0, seq_now - entry.first_inserted_seq)
-
-        hl_s = cfg.recency_half_life_seconds
-        hl_req = cfg.recency_half_life_requests
-        idle_steps = max(
-            0.0,
-            idle_s / hl_s if hl_s > 0.0 else 0.0,
-            idle_req / hl_req if hl_req > 0 else 0.0,
-        )
-        life_windows = max(
-            1.0,
-            age_s / hl_s if hl_s > 0.0 else 1.0,
-            age_req / hl_req if hl_req > 0 else 1.0,
-        )
-
-        recency = math.pow(2.0, -min(idle_steps, 500.0))
-        ghost_reuse = (
-            max(0, self._ghost_freq.get((task_hash, entry.msg_hash), 1) - 1)
-            if task_hash
-            else 0
-        )
-        eff_reuse = max(entry.reuse_count, ghost_reuse)
-        reuse_density = eff_reuse / life_windows
-        return recency * (
-            cfg.recency_weight + cfg.frequency_weight * math.log2(1.0 + reuse_density)
-        )
-
-    def _evict_sort_key(
-        self,
-        task_hash: str,
-        entry: CachedMessageEntry,
-        *,
-        now_mono: float,
-        access_seq: int,
-    ) -> tuple[float, int, float, int, float, int, int, str, str]:
-        score = self.entry_retention_score(
-            entry,
-            task_hash=task_hash,
-            now_mono=now_mono,
-            access_seq=access_seq,
-        )
-        return (
-            score,
-            entry.reuse_count,
-            entry.last_used_mono,
-            entry.last_used_seq,
-            entry.first_inserted_mono,
-            entry.first_inserted_seq,
-            -entry.size_bytes,
-            entry.msg_hash,
-            task_hash,
-        )
+        return retention_score(entry, self._pruning, seq_now, t_now)
 
     def _resolve_task_hash(self, prompt: CompiledPrompt) -> str:
         if prompt.task_hash:
             return prompt.task_hash
-        if prompt.segments and prompt.segments[0].content_hash:
-            return prompt.segments[0].content_hash
         return hash_message("fallback", prompt.formatted_text)
 
     def _effective_segments(self, prompt: CompiledPrompt) -> list[PromptSegment]:
@@ -270,6 +211,465 @@ class ReRopeKvCacheManager:
                 )
         return out
 
+    def commit_tokens(self, seq_id: int, new_tokens: list[int]) -> None:
+        return None
+
+    def prune(
+        self,
+        target_bytes: int | None = None,
+        max_entries: int | None = None,
+        task_hash: str | None = None,
+        *,
+        include_pinned: bool = False,
+    ) -> PruneResult:
+        if target_bytes is not None and target_bytes < 0:
+            raise ValueError("target_bytes must be >= 0")
+        if max_entries is not None and max_entries < 0:
+            raise ValueError("max_entries must be >= 0")
+        if target_bytes is None and max_entries is None:
+            target_bytes = self._pruning.max_bytes or None
+            max_entries = self._pruning.max_entries or None
+        return self._make_room(target_bytes, max_entries, task_hash, "", {})
+
+    def _make_room(
+        self,
+        byte_limit: int | None,
+        entry_limit: int | None,
+        task_filter: str | None,
+        incoming_task: str,
+        pending: dict[str, CachedMessageEntry],
+    ) -> PruneResult:
+        start = time.perf_counter()
+        result = PruneResult(pressure_before=self.cache_pressure())
+        entries = [
+            (th, entry, False)
+            for th, task in self._tasks.items()
+            if task_filter is None or th == task_filter
+            for entry in task.entries.values()
+        ]
+        entries.extend((incoming_task, entry, True) for entry in pending.values())
+        if (entry_limit is not None and len(entries) > entry_limit) or (
+            byte_limit is not None and sum(e.size_bytes for _, e, _ in entries) > byte_limit
+        ):
+            now = self._monotonic_clock()
+            entries.sort(
+                key=lambda item: (
+                    self.entry_retention_score(item[1], now_mono=now),
+                    item[1].last_used_seq,
+                    item[1].insert_order,
+                ),
+                reverse=True,
+            )
+            count = size = 0
+            for th, entry, incoming in entries:
+                n = entry.size_bytes
+                if (byte_limit is None or size + n <= byte_limit) and (
+                    entry_limit is None or count < entry_limit
+                ):
+                    count += 1
+                    size += n
+                    continue
+                mh = entry.msg_hash
+                self._ghosts[th, mh] = (
+                    entry.first_inserted_at,
+                    entry.first_inserted_mono,
+                    entry.first_inserted_seq,
+                    entry.reuse_count,
+                )
+                entry.release()
+                if incoming:
+                    del pending[mh]
+                    continue
+                task = self._tasks[th]
+                del task.entries[mh]
+                task.evicted_entries += 1
+                task.evicted_bytes += n
+                result.evicted_entries += 1
+                result.evicted_bytes += n
+                result.evicted_hashes.append(mh)
+                result.evicted_ids.append(f"{th}:{mh}")
+                if not task.entries and th != incoming_task:
+                    del self._tasks[th]
+            while len(self._ghosts) > 4096:
+                del self._ghosts[next(iter(self._ghosts))]
+        if result.evicted_entries:
+            self._total_evicted_entries += result.evicted_entries
+            self._total_evicted_bytes += result.evicted_bytes
+            self._prune_count += 1
+            result.prune_ms = (time.perf_counter() - start) * 1000
+        result.remaining_entries, result.remaining_bytes = self._total_cache_usage()
+        result.pressure_after = self.cache_pressure()
+        return result
+
+    def _finalize_snapshot(
+        self,
+        task_hash: str,
+        *,
+        stored_entries: int = 0,
+        stored_bytes: int = 0,
+        stored_sizes: dict[str, int] | None = None,
+        stored_timestamps: dict[str, tuple[float, float]] | None = None,
+        prune_res: PruneResult | None = None,
+        rotate_ms: float = 0.0,
+        serialize_ms: float = 0.0,
+        store_ms: float = 0.0,
+    ) -> FinalizeResult:
+        task_after = self._tasks.get(task_hash)
+        total_entries, total_bytes = self._total_cache_usage()
+        pressure = self._pressure_for(
+            total_entries,
+            total_bytes,
+            self._pruning.max_bytes,
+            self._pruning.max_entries,
+        )
+        return FinalizeResult(
+            stored_entries=stored_entries,
+            stored_bytes=stored_bytes,
+            stored_sizes=stored_sizes or {},
+            stored_timestamps=stored_timestamps or {},
+            task_entry_count=len(task_after.entries) if task_after is not None else 0,
+            task_total_bytes=task_after.size_bytes if task_after is not None else 0,
+            evicted_entries=prune_res.evicted_entries if prune_res is not None else 0,
+            evicted_bytes=prune_res.evicted_bytes if prune_res is not None else 0,
+            cache_total_entries=total_entries,
+            cache_total_bytes=total_bytes,
+            cache_pressure=round(pressure, 4),
+            cache_prune_ms=prune_res.prune_ms if prune_res is not None else 0.0,
+            cache_rotate_ms=rotate_ms,
+            cache_serialize_ms=serialize_ms,
+            cache_store_ms=store_ms,
+        )
+
+    def finalize_request(self, result: PrefillResult) -> FinalizeResult:
+        if result.aborted or not result.task_hash:
+            return FinalizeResult()
+
+        task_cache = self._tasks.get(result.task_hash)
+        if task_cache is None:
+            return FinalizeResult()
+
+        if not result.cache_enabled or not (result.new_segments or result.checkpoints):
+            self._ctx.kv_clear(False)
+            return self._finalize_snapshot(result.task_hash)
+
+        t_store_start = time.perf_counter()
+        now_wall = self._wall_clock()
+        now_mono = self._monotonic_clock()
+        rotate_ms = 0.0
+        serialize_ms = 0.0
+        stored_sizes: dict[str, int] = {}
+        stored_timestamps: dict[str, tuple[float, float]] = {}
+        stored_items: list[dict[str, Any]] = []
+        stored_bytes = 0
+        skipped_swa = 0
+
+        cfg = self._pruning
+        pending = {c.msg_hash: c for c in result.checkpoints}
+        scratch_seq = 1 if result.seq_id == 0 else 0
+        for seg, start_pos, end_pos in result.new_segments:
+            if not seg.content_hash:
+                continue
+            existing = task_cache.entries.get(seg.content_hash)
+            if (
+                existing
+                and existing.tokens == seg.tokens
+                and (start_pos != 0 or existing.base_pos == 0)
+            ):
+                continue
+            cached_pre = result.pre_serialized_kv.get(seg.content_hash)
+            if cached_pre is not None:
+                if not self._hybrid:
+                    self._ctx.kv_seq_rm(result.seq_id, start_pos, end_pos)
+                kv_bytes = cached_pre
+            else:
+                self._ctx.kv_seq_rm(scratch_seq, -1, -1)
+                self._ctx.kv_seq_cp(result.seq_id, scratch_seq, start_pos, end_pos)
+                if not self._hybrid:
+                    self._ctx.kv_seq_rm(result.seq_id, start_pos, end_pos)
+
+                if self._n_swa > 0:
+                    bounds = self._ctx.kv_seq_bounds(scratch_seq)
+                    if bounds.empty or bounds.pos_min != start_pos or bounds.pos_max != end_pos - 1:
+                        self._ctx.kv_seq_rm(scratch_seq, -1, -1)
+                        skipped_swa += 1
+                        continue
+
+                t_ser = time.perf_counter()
+                kv_bytes: KvStateData = save_seq_state(
+                    self._ctx,
+                    scratch_seq,
+                    flags=_native.STATE_SEQ_FLAG_ATTN_ONLY if self._hybrid else 0,
+                    storage=self._storage,
+                )
+                serialize_ms += (time.perf_counter() - t_ser) * 1000.0
+                self._ctx.kv_seq_rm(scratch_seq, -1, -1)
+
+            entry = CachedMessageEntry(
+                seg.content_hash, seg.role, list(seg.tokens), kv_bytes, start_pos, name=seg.name
+            )
+            if existing:
+                entry.first_inserted_at = existing.first_inserted_at
+                entry.first_inserted_mono = existing.first_inserted_mono
+                entry.first_inserted_seq = existing.first_inserted_seq
+                entry.last_used_seq = existing.last_used_seq
+                entry.reuse_count = existing.reuse_count
+                existing.release()
+                del task_cache.entries[seg.content_hash]
+            pending[seg.content_hash] = entry
+        self._ctx.kv_clear(False)
+        for key, entry in pending.items():
+            ghost = self._ghosts.pop((result.task_hash, key), None)
+            if ghost:
+                (
+                    entry.first_inserted_at,
+                    entry.first_inserted_mono,
+                    entry.first_inserted_seq,
+                    entry.reuse_count,
+                ) = ghost
+            self._touch(entry, now_wall, now_mono)
+            self._insert_order += 1
+            entry.insert_order = self._insert_order
+
+        proposed = len(pending)
+        prune_res = self._make_room(
+            cfg.max_bytes or None, cfg.max_entries or None, None, result.task_hash, pending
+        )
+        skipped_admission = proposed - len(pending)
+        task_cache.entries.update(pending)
+        if not task_cache.entries:
+            del self._tasks[result.task_hash]
+        for key, entry in pending.items():
+            stored_sizes[key] = entry.size_bytes
+            stored_bytes += entry.size_bytes
+            stored_timestamps[key] = (entry.first_inserted_at, entry.last_used_at)
+            if entry.chunk_hashes:
+                continue
+            stored_items.append(
+                {
+                    "id": f"{result.task_hash}:{key}",
+                    "task_hash": result.task_hash,
+                    "task_tag": result.task_hash[:12],
+                    "msg_hash": key,
+                    "name": entry.name,
+                    "role": entry.role,
+                    "n_tokens": entry.n_tokens,
+                    "size_bytes": entry.size_bytes,
+                    "base_pos": entry.base_pos,
+                    "storage": entry.storage,
+                    "reuse_count": entry.reuse_count,
+                    "pinned": False,
+                    "insert_order": entry.insert_order,
+                }
+            )
+
+        store_ms = (time.perf_counter() - t_store_start) * 1000.0
+        fin_res = self._finalize_snapshot(
+            result.task_hash,
+            stored_entries=len(stored_sizes),
+            stored_bytes=stored_bytes,
+            stored_sizes=stored_sizes,
+            stored_timestamps=stored_timestamps,
+            prune_res=prune_res,
+            rotate_ms=rotate_ms,
+            serialize_ms=serialize_ms,
+            store_ms=store_ms,
+        )
+        if logger.isEnabledFor(logging.INFO):
+            mib = 1024.0 * 1024.0
+            max_mib_str = f"/{cfg.max_bytes / mib:.1f}MiB" if cfg.max_bytes > 0 else ""
+            logger.info(
+                "[cache task=%s] admit stored=%d (+%.2fMiB) skipped(admit=%d swa=%d) "
+                "evicted=%d (-%.2fMiB) | total=%d entries %.2fMiB%s (pressure=%.3f) "
+                "store=%.1fms prune=%.1fms",
+                result.task_hash[:12] if result.task_hash else "-",
+                fin_res.stored_entries,
+                fin_res.stored_bytes / mib,
+                skipped_admission,
+                skipped_swa,
+                fin_res.evicted_entries,
+                fin_res.evicted_bytes / mib,
+                fin_res.cache_total_entries,
+                fin_res.cache_total_bytes / mib,
+                max_mib_str,
+                fin_res.cache_pressure,
+                store_ms,
+                fin_res.cache_prune_ms,
+                extra={
+                    "covas_event": {
+                        "type": "cache_admit",
+                        "mode": "hybrid_rerope" if self._hybrid else "rerope",
+                        "task_hash": result.task_hash,
+                        "task_tag": result.task_hash[:12] if result.task_hash else "-",
+                        "stored_entries": fin_res.stored_entries,
+                        "stored_bytes": fin_res.stored_bytes,
+                        "skipped_admission": skipped_admission,
+                        "skipped_swa": skipped_swa,
+                        "evicted_entries": fin_res.evicted_entries,
+                        "evicted_bytes": fin_res.evicted_bytes,
+                        "evicted_ids": prune_res.evicted_ids if prune_res is not None else [],
+                        "stored_items": stored_items,
+                        "total_entries": fin_res.cache_total_entries,
+                        "total_bytes": fin_res.cache_total_bytes,
+                        "max_bytes": cfg.max_bytes,
+                        "pressure": round(fin_res.cache_pressure, 4),
+                        "store_ms": round(store_ms, 2),
+                        "prune_ms": round(fin_res.cache_prune_ms, 2),
+                    }
+                },
+            )
+        return fin_res
+
+    def clear(self, seq_id: int | None = None, task_hash: str | None = None) -> None:
+        if task_hash is not None:
+            removed_task = self._tasks.pop(task_hash, None)
+            if removed_task is not None:
+                for entry in removed_task.entries.values():
+                    entry.release()
+            for k in [k for k in self._ghosts if k[0] == task_hash]:
+                self._ghosts.pop(k, None)
+            return
+        if seq_id is not None:
+            self._validate_seq_id(seq_id)
+            self._ctx.kv_seq_rm(seq_id, -1, -1)
+            return
+        self._ctx.kv_clear(False)
+        for task in self._tasks.values():
+            for entry in task.entries.values():
+                entry.release()
+        self._tasks.clear()
+        self._ghosts.clear()
+
+    def stats(self) -> dict[str, Any]:
+        now_mono = self._monotonic_clock()
+        total_entries, total_bytes = self._total_cache_usage()
+        pressure = self._pressure_for(
+            total_entries,
+            total_bytes,
+            self._pruning.max_bytes,
+            self._pruning.max_entries,
+        )
+        hit_ratio = (
+            self._total_cached_tokens / self._total_prompt_tokens
+            if self._total_prompt_tokens > 0
+            else 0.0
+        )
+
+        tasks_out: dict[str, Any] = {}
+        blocks_raw: list[tuple[int, float, dict[str, Any]]] = []
+        for thash, task in self._tasks.items():
+            t_tag = thash[:12] if thash else "-"
+            for entry in task.entries.values():
+                if entry.chunk_hashes:
+                    continue
+                blocks_raw.append(
+                    (
+                        entry.insert_order,
+                        entry.first_inserted_mono,
+                        {
+                            "id": f"{thash}:{entry.msg_hash}",
+                            "task_hash": thash,
+                            "task_tag": t_tag,
+                            "msg_hash": entry.msg_hash,
+                            "name": entry.name or entry.role,
+                            "role": entry.role,
+                            "n_tokens": entry.n_tokens,
+                            "size_bytes": entry.size_bytes,
+                            "storage": entry.storage,
+                            "reuse_count": entry.reuse_count,
+                            "pinned": entry.pinned,
+                            "insert_order": entry.insert_order,
+                        },
+                    )
+                )
+            tasks_out[thash] = {
+                "task_hash": thash,
+                "request_count": task.request_count,
+                "entry_count": len(task.entries),
+                "size_bytes": task.size_bytes,
+                "total_prompt_tokens": task.total_prompt_tokens,
+                "total_cached_tokens": task.total_cached_tokens,
+                "first_inserted_at": task.first_inserted_at,
+                "last_used_at": task.last_used_at,
+                "evicted_entries": task.evicted_entries,
+                "evicted_bytes": task.evicted_bytes,
+                "entries": [
+                    {
+                        "msg_hash": entry.msg_hash,
+                        "name": entry.name,
+                        "role": entry.role,
+                        "n_tokens": entry.n_tokens,
+                        "base_pos": entry.base_pos,
+                        "size_bytes": entry.size_bytes,
+                        "storage": entry.storage,
+                        "reuse_count": entry.reuse_count,
+                        "first_inserted_at": entry.first_inserted_at,
+                        "last_used_at": entry.last_used_at,
+                        "insert_order": entry.insert_order,
+                        "age_seconds": round(max(0.0, now_mono - entry.first_inserted_mono), 6),
+                        "idle_seconds": round(max(0.0, now_mono - entry.last_used_mono), 6),
+                        "retention_score": round(
+                            self.entry_retention_score(
+                                entry,
+                                now_mono=now_mono,
+                                access_seq=self._access_seq,
+                            ),
+                            6,
+                        ),
+                        "pinned": entry.pinned,
+                    }
+                    for entry in task.entries.values()
+                ],
+            }
+
+        blocks_raw.sort(key=lambda item: (item[0], item[1]))
+        blocks_out = [item[2] for item in blocks_raw]
+        total_ram_bytes = sum(
+            entry.ram_bytes for task in self._tasks.values() for entry in task.entries.values()
+        )
+        total_vram_bytes = sum(
+            entry.vram_bytes for task in self._tasks.values() for entry in task.entries.values()
+        )
+
+        return {
+            "mode": "hybrid_rerope" if self._hybrid else "rerope",
+            "storage": self._storage,
+            "ram_bytes": total_ram_bytes,
+            "vram_bytes": total_vram_bytes,
+            "n_ctx": self._ctx.n_ctx,
+            "n_ctx_seq": self._ctx.n_ctx_seq,
+            "n_seq_max": self._ctx.n_seq_max,
+            "kv_unified": self._ctx.kv_unified,
+            "memory_can_shift": self._ctx.memory_can_shift(),
+            "max_tokens_per_chunk": self._max_tokens_per_chunk,
+            "ghost_entries": len(self._ghosts),
+            "task_count": len(self._tasks),
+            "total_entries": total_entries,
+            "total_bytes": total_bytes,
+            "max_bytes": self._pruning.max_bytes,
+            "max_entries": self._pruning.max_entries,
+            "target_ratio": self._pruning.target_ratio,
+            "cache_pressure": round(pressure, 4),
+            "total_evicted_entries": self._total_evicted_entries,
+            "total_evicted_bytes": self._total_evicted_bytes,
+            "prune_count": self._prune_count,
+            "requests_prepared": self._requests_prepared,
+            "total_prompt_tokens": self._total_prompt_tokens,
+            "total_cached_tokens": self._total_cached_tokens,
+            "cache_hit_ratio": hit_ratio,
+            "policy": {
+                "recency_weight": self._pruning.recency_weight,
+                "frequency_weight": self._pruning.frequency_weight,
+                "recency_half_life_seconds": self._pruning.recency_half_life_seconds,
+                "recency_half_life_requests": self._pruning.recency_half_life_requests,
+                "min_age_seconds": self._pruning.min_age_seconds,
+                "pin_task_root": False,
+            },
+            "blocks": blocks_out,
+            "tasks": tasks_out,
+        }
+
+
+class ReRopeKvCacheManager(_ChunkCache):
     def _decode_run(
         self,
         tokens: list[int],
@@ -321,8 +721,10 @@ class ReRopeKvCacheManager:
                 return 2, rerope_ms, decode_ms
 
             offset = end
-            if pp_total_to_decode > step_size and offset < n_run and logger.isEnabledFor(
-                logging.INFO
+            if (
+                pp_total_to_decode > step_size
+                and offset < n_run
+                and logger.isEnabledFor(logging.INFO)
             ):
                 done_now = pp_decoded_before + offset
                 rem = max(0, pp_total_to_decode - done_now)
@@ -457,7 +859,7 @@ class ReRopeKvCacheManager:
                 if (
                     p_ent is not None
                     and p_ent.tokens == p_seg.tokens
-                    and (p_ent.base_pos == 0) == (p_pos == 0)
+                    and (p_pos != 0 or p_ent.base_pos == 0)
                 ):
                     planned_hits += 1
                     planned_cached_tok += p_len
@@ -502,9 +904,7 @@ class ReRopeKvCacheManager:
                         {
                             "index": p_idx,
                             "id": (
-                                f"{task_hash}:{p_seg.content_hash}"
-                                if st_code == "miss"
-                                else ""
+                                f"{task_hash}:{p_seg.content_hash}" if st_code == "miss" else ""
                             ),
                             "msg_hash": p_seg.content_hash if st_code == "miss" else "",
                             "name": p_seg.name,
@@ -516,7 +916,7 @@ class ReRopeKvCacheManager:
                             "base_pos": p_pos if st_code == "miss" else None,
                             "shift": 0,
                             "reuse_count": 0,
-                            "pinned": bool(p_seg.pinned),
+                            "pinned": False,
                         }
                     )
                 p_pos += p_len
@@ -524,9 +924,7 @@ class ReRopeKvCacheManager:
                 planned_decode_tok = 1
                 planned_cached_tok = max(0, planned_cached_tok - 1)
             hit_pct = (planned_cached_tok / len(tokens) * 100.0) if tokens else 0.0
-            hit_summary = ", ".join(
-                f"{r}x{len(ls)}:{sum(ls)}" for r, ls in hit_by_role.items()
-            )
+            hit_summary = ", ".join(f"{r}x{len(ls)}:{sum(ls)}" for r, ls in hit_by_role.items())
             miss_summary = ", ".join(miss_items[:12]) + (
                 f", ... (+{len(miss_items) - 12} more)" if len(miss_items) > 12 else ""
             )
@@ -604,7 +1002,7 @@ class ReRopeKvCacheManager:
             if (
                 entry is not None
                 and entry.tokens == seg_tokens
-                and (entry.base_pos == 0) == (seg_start == 0)
+                and (seg_start != 0 or entry.base_pos == 0)
             ):
                 if pending_tokens:
                     rc, r_ms, d_ms = self._decode_run(
@@ -690,12 +1088,7 @@ class ReRopeKvCacheManager:
                 seg_restore_ms = (time.perf_counter() - t_res) * 1000.0
                 cache_restore_ms += seg_restore_ms
 
-                entry.reuse_count += 1
-                entry.last_used_at = now_wall
-                entry.last_used_mono = now_mono
-                entry.last_used_seq = self._access_seq
-                entry.last_used_task_req = task_cache.request_count
-                self._record_ghost_seen(task_hash, seg.content_hash)
+                self._touch(entry, now_wall, now_mono)
                 cached_tokens += seg_len
                 cache_hits += 1
                 segment_events.append(
@@ -726,7 +1119,6 @@ class ReRopeKvCacheManager:
                     cache_misses += 1
                     if seg.content_hash not in seen_new_hashes:
                         seen_new_hashes.add(seg.content_hash)
-                        self._record_ghost_seen(task_hash, seg.content_hash)
                         new_segments.append((seg, seg_start, seg_end))
                         pending_new_segs.append((seg, seg_start, seg_end))
                 segment_events.append(
@@ -874,643 +1266,3 @@ class ReRopeKvCacheManager:
             prefill_decode_ms=prefill_decode_ms,
             prefill_total_ms=prefill_total_ms,
         )
-
-    def commit_tokens(self, seq_id: int, new_tokens: list[int]) -> None:
-        return None
-
-    def _prune_internal(
-        self,
-        *,
-        soft_bytes: int | None,
-        hard_bytes: int | None,
-        soft_entries: int | None,
-        hard_entries: int | None,
-        task_hash: str | None = None,
-        protected_keys: set[tuple[str, str]] | None = None,
-        include_pinned: bool = False,
-        now_mono: float | None = None,
-    ) -> PruneResult:
-        t_start = time.perf_counter()
-        t_now = self._monotonic_clock() if now_mono is None else now_mono
-        total_entries_before, total_bytes_before = self._total_cache_usage()
-        pressure_before = self._pressure_for(
-            total_entries_before,
-            total_bytes_before,
-            self._pruning.max_bytes,
-            self._pruning.max_entries,
-        )
-
-        if task_hash is not None:
-            task_obj = self._tasks.get(task_hash)
-            tasks_in_scope = [(task_hash, task_obj)] if task_obj is not None else []
-        else:
-            tasks_in_scope = list(self._tasks.items())
-
-        scope_entries = sum(len(t.entries) for _, t in tasks_in_scope)
-        scope_bytes = sum(t.size_bytes for _, t in tasks_in_scope)
-
-        def _exceeds_soft(cur_entries: int, cur_bytes: int) -> bool:
-            if soft_bytes is not None and cur_bytes > soft_bytes:
-                return True
-            return soft_entries is not None and cur_entries > soft_entries
-
-        def _exceeds_hard(cur_entries: int, cur_bytes: int) -> bool:
-            if hard_bytes is not None and cur_bytes > hard_bytes:
-                return True
-            return hard_entries is not None and cur_entries > hard_entries
-
-        if not _exceeds_soft(scope_entries, scope_bytes):
-            return PruneResult(
-                remaining_entries=total_entries_before,
-                remaining_bytes=total_bytes_before,
-                pressure_before=round(pressure_before, 4),
-                pressure_after=round(pressure_before, 4),
-                prune_ms=(time.perf_counter() - t_start) * 1000.0,
-            )
-
-        tier0_dead: list[tuple[tuple[Any, ...], str, str]] = []
-        tier0_live: list[tuple[tuple[Any, ...], str, str]] = []
-        tier1: list[tuple[tuple[Any, ...], str, str]] = []
-        tier2: list[tuple[tuple[Any, ...], str, str]] = []
-        tier3: list[tuple[tuple[Any, ...], str, str]] = []
-        prot = protected_keys or set()
-        min_age = self._pruning.min_age_seconds
-
-        for thash, task in tasks_in_scope:
-            for mhash, entry in task.entries.items():
-                item = (
-                    self._evict_sort_key(
-                        thash,
-                        entry,
-                        now_mono=t_now,
-                        access_seq=self._access_seq,
-                    ),
-                    thash,
-                    mhash,
-                )
-                if entry.pinned:
-                    if include_pinned:
-                        tier3.append(item)
-                    continue
-                if (thash, mhash) in prot:
-                    tier2.append(item)
-                elif max(0.0, t_now - entry.first_inserted_mono) >= min_age:
-                    # Entries absent from their own task's latest request (t_idle >= 1)
-                    # are either one-shots or dropped from a sliding window: evict them
-                    # before touching entries still active in another task's latest turn.
-                    task_idle = max(0, task.request_count - entry.last_used_task_req)
-                    if task_idle >= 1:
-                        tier0_dead.append(item)
-                    else:
-                        tier0_live.append(item)
-                else:
-                    tier1.append(item)
-
-        tier0_dead.sort(key=lambda it: it[0])
-        tier0_live.sort(key=lambda it: it[0])
-        tier1.sort(key=lambda it: it[0])
-        tier2.sort(key=lambda it: it[0])
-        tier3.sort(key=lambda it: it[0])
-
-        evicted_entries = 0
-        evicted_bytes = 0
-        evicted_hashes: list[str] = []
-        evicted_ids: list[str] = []
-
-        def _evict_from(
-            candidates: list[tuple[tuple[Any, ...], str, str]],
-            limit_fn: Callable[[int, int], bool],
-        ) -> None:
-            nonlocal scope_entries, scope_bytes, evicted_entries, evicted_bytes
-            for _, thash, mhash in candidates:
-                if not limit_fn(scope_entries, scope_bytes):
-                    break
-                task = self._tasks.get(thash)
-                if task is None:
-                    continue
-                removed = task.entries.pop(mhash, None)
-                if removed is None:
-                    continue
-                ev_bytes = removed.size_bytes
-                removed.release()
-                task.evicted_entries += 1
-                task.evicted_bytes += ev_bytes
-                self._total_evicted_entries += 1
-                self._total_evicted_bytes += ev_bytes
-                scope_entries -= 1
-                scope_bytes -= ev_bytes
-                evicted_entries += 1
-                evicted_bytes += ev_bytes
-                evicted_hashes.append(mhash)
-                evicted_ids.append(f"{thash}:{mhash}")
-                if not task.entries:
-                    self._tasks.pop(thash, None)
-
-        _evict_from(tier0_dead, _exceeds_soft)
-        _evict_from(tier0_live, _exceeds_hard)
-        _evict_from(tier1, _exceeds_hard)
-        _evict_from(tier2, _exceeds_hard)
-        if include_pinned:
-            _evict_from(tier3, _exceeds_hard)
-
-        if evicted_entries > 0:
-            self._prune_count += 1
-
-        remaining_entries, remaining_bytes = self._total_cache_usage()
-        pressure_after = self._pressure_for(
-            remaining_entries,
-            remaining_bytes,
-            self._pruning.max_bytes,
-            self._pruning.max_entries,
-        )
-        return PruneResult(
-            evicted_entries=evicted_entries,
-            evicted_bytes=evicted_bytes,
-            evicted_hashes=evicted_hashes,
-            evicted_ids=evicted_ids,
-            remaining_entries=remaining_entries,
-            remaining_bytes=remaining_bytes,
-            pressure_before=round(pressure_before, 4),
-            pressure_after=round(pressure_after, 4),
-            prune_ms=(time.perf_counter() - t_start) * 1000.0,
-        )
-
-    def prune(
-        self,
-        target_bytes: int | None = None,
-        max_entries: int | None = None,
-        task_hash: str | None = None,
-        *,
-        include_pinned: bool = False,
-    ) -> PruneResult:
-        if target_bytes is not None and target_bytes < 0:
-            raise ValueError("target_bytes must be >= 0")
-        if max_entries is not None and max_entries < 0:
-            raise ValueError("max_entries must be >= 0")
-
-        if target_bytes is None and max_entries is None:
-            cfg = self._pruning
-            if cfg.max_bytes == 0 and cfg.max_entries == 0:
-                total_entries, total_bytes = self._total_cache_usage()
-                return PruneResult(
-                    remaining_entries=total_entries,
-                    remaining_bytes=total_bytes,
-                )
-            hard_bytes = cfg.max_bytes if cfg.max_bytes > 0 else None
-            soft_bytes = (
-                int(hard_bytes * cfg.target_ratio) if hard_bytes is not None else None
-            )
-            hard_entries = cfg.max_entries if cfg.max_entries > 0 else None
-            soft_entries = (
-                max(1, int(hard_entries * cfg.target_ratio))
-                if hard_entries is not None
-                else None
-            )
-        else:
-            soft_bytes = target_bytes
-            hard_bytes = target_bytes
-            soft_entries = max_entries
-            hard_entries = max_entries
-
-        return self._prune_internal(
-            soft_bytes=soft_bytes,
-            hard_bytes=hard_bytes,
-            soft_entries=soft_entries,
-            hard_entries=hard_entries,
-            task_hash=task_hash,
-            include_pinned=include_pinned,
-        )
-
-    def _finalize_snapshot(
-        self,
-        task_hash: str,
-        *,
-        stored_entries: int = 0,
-        stored_bytes: int = 0,
-        stored_sizes: dict[str, int] | None = None,
-        stored_timestamps: dict[str, tuple[float, float]] | None = None,
-        prune_res: PruneResult | None = None,
-        rotate_ms: float = 0.0,
-        serialize_ms: float = 0.0,
-        store_ms: float = 0.0,
-    ) -> FinalizeResult:
-        task_after = self._tasks.get(task_hash)
-        total_entries, total_bytes = self._total_cache_usage()
-        pressure = self._pressure_for(
-            total_entries,
-            total_bytes,
-            self._pruning.max_bytes,
-            self._pruning.max_entries,
-        )
-        return FinalizeResult(
-            stored_entries=stored_entries,
-            stored_bytes=stored_bytes,
-            stored_sizes=stored_sizes or {},
-            stored_timestamps=stored_timestamps or {},
-            task_entry_count=len(task_after.entries) if task_after is not None else 0,
-            task_total_bytes=task_after.size_bytes if task_after is not None else 0,
-            evicted_entries=prune_res.evicted_entries if prune_res is not None else 0,
-            evicted_bytes=prune_res.evicted_bytes if prune_res is not None else 0,
-            cache_total_entries=total_entries,
-            cache_total_bytes=total_bytes,
-            cache_pressure=round(pressure, 4),
-            cache_prune_ms=prune_res.prune_ms if prune_res is not None else 0.0,
-            cache_rotate_ms=rotate_ms,
-            cache_serialize_ms=serialize_ms,
-            cache_store_ms=store_ms,
-        )
-
-    def finalize_request(self, result: PrefillResult) -> FinalizeResult:
-        if result.aborted or not result.task_hash:
-            return FinalizeResult()
-
-        task_cache = self._tasks.get(result.task_hash)
-        if task_cache is None:
-            return FinalizeResult()
-
-        if not result.cache_enabled or not result.new_segments:
-            self._ctx.kv_clear(False)
-            return self._finalize_snapshot(result.task_hash)
-
-        scratch_seqs = [sid for sid in range(self._ctx.n_seq_max) if sid != result.seq_id]
-        if not scratch_seqs:
-            return self._finalize_snapshot(result.task_hash)
-
-        pending = [
-            item
-            for item in result.new_segments
-            if item[0].content_hash and item[0].content_hash not in task_cache.entries
-        ]
-        if not pending:
-            self._ctx.kv_clear(False)
-            return self._finalize_snapshot(result.task_hash)
-
-        t_store_start = time.perf_counter()
-        now_wall = self._wall_clock()
-        now_mono = self._monotonic_clock()
-        rotate_ms = 0.0
-        serialize_ms = 0.0
-        stored_sizes: dict[str, int] = {}
-        stored_timestamps: dict[str, tuple[float, float]] = {}
-        stored_items: list[dict[str, Any]] = []
-        stored_bytes = 0
-        skipped_admission = 0
-        skipped_swa = 0
-        skipped_oversized = 0
-
-        # Compute bytes currently held by active proven + pinned entries so we can skip
-        # serializing unproven one-shot segments when the budget is already full of proven data.
-        proven_active_bytes = 0
-        if self._pruning.max_bytes > 0:
-            for th, t in self._tasks.items():
-                for mh, e in t.entries.items():
-                    t_idle = max(0, t.request_count - e.last_used_task_req)
-                    g_freq = self._ghost_freq.get((th, mh), e.reuse_count + 1)
-                    if e.pinned or (t_idle == 0 and (e.reuse_count >= 1 or g_freq >= 2)):
-                        proven_active_bytes += e.size_bytes
-
-        scratch_seq = scratch_seqs[0]
-        for seg, start_pos, end_pos in pending:
-            is_pinned = bool(
-                self._pruning.pin_task_root
-                and (seg.pinned or seg.content_hash == result.task_hash)
-            )
-            g_freq = self._ghost_freq.get((result.task_hash, seg.content_hash), 1)
-            if (
-                self._pruning.max_bytes > 0
-                and not is_pinned
-                and g_freq <= 1
-                and proven_active_bytes >= self._pruning.max_bytes
-            ):
-                self._ctx.kv_seq_rm(result.seq_id, start_pos, end_pos)
-                skipped_admission += 1
-                continue
-
-            cached_pre = result.pre_serialized_kv.get(seg.content_hash)
-            if cached_pre is not None:
-                self._ctx.kv_seq_rm(result.seq_id, start_pos, end_pos)
-                kv_bytes = cached_pre
-            else:
-                self._ctx.kv_seq_rm(scratch_seq, -1, -1)
-                self._ctx.kv_seq_cp(result.seq_id, scratch_seq, start_pos, end_pos)
-                self._ctx.kv_seq_rm(result.seq_id, start_pos, end_pos)
-
-                if self._n_swa > 0:
-                    bounds = self._ctx.kv_seq_bounds(scratch_seq)
-                    if bounds.empty or bounds.pos_min != start_pos or bounds.pos_max != end_pos - 1:
-                        self._ctx.kv_seq_rm(scratch_seq, -1, -1)
-                        skipped_swa += 1
-                        continue
-
-                t_ser = time.perf_counter()
-                kv_bytes: KvStateData = save_seq_state(
-                    self._ctx,
-                    scratch_seq,
-                    storage=self._storage,
-                )
-                serialize_ms += (time.perf_counter() - t_ser) * 1000.0
-                self._ctx.kv_seq_rm(scratch_seq, -1, -1)
-
-            kv_size = state_size_bytes(kv_bytes)
-            if self._pruning.max_bytes > 0 and kv_size > self._pruning.max_bytes:
-                release_state(kv_bytes)
-                skipped_oversized += 1
-                continue
-
-            self._insert_order += 1
-            ins_order = self._insert_order
-            task_cache.entries[seg.content_hash] = CachedMessageEntry(
-                msg_hash=seg.content_hash,
-                role=seg.role,
-                tokens=list(seg.tokens),
-                kv_bytes=kv_bytes,
-                base_pos=start_pos,
-                reuse_count=0,
-                first_inserted_at=now_wall,
-                last_used_at=now_wall,
-                first_inserted_mono=now_mono,
-                last_used_mono=now_mono,
-                first_inserted_seq=self._access_seq,
-                last_used_seq=self._access_seq,
-                last_used_task_req=task_cache.request_count,
-                pinned=is_pinned,
-                name=seg.name,
-                insert_order=ins_order,
-            )
-            if is_pinned or g_freq >= 2:
-                proven_active_bytes += kv_size
-            stored_sizes[seg.content_hash] = kv_size
-            stored_timestamps[seg.content_hash] = (now_wall, now_wall)
-            stored_items.append(
-                {
-                    "id": f"{result.task_hash}:{seg.content_hash}",
-                    "task_hash": result.task_hash,
-                    "task_tag": result.task_hash[:12] if result.task_hash else "-",
-                    "msg_hash": seg.content_hash,
-                    "name": seg.name,
-                    "role": seg.role,
-                    "n_tokens": len(seg.tokens),
-                    "size_bytes": kv_size,
-                    "storage": state_storage(kv_bytes),
-                    "reuse_count": 0,
-                    "pinned": is_pinned,
-                    "insert_order": ins_order,
-                }
-            )
-            stored_bytes += kv_size
-
-        if stored_sizes:
-            task_cache.last_used_at = now_wall
-            task_cache.last_used_mono = now_mono
-        self._ctx.kv_clear(False)
-
-        prune_res: PruneResult | None = None
-        cfg = self._pruning
-        total_entries, total_bytes = self._total_cache_usage()
-        over_bytes = cfg.max_bytes > 0 and total_bytes > cfg.max_bytes
-        over_entries = cfg.max_entries > 0 and total_entries > cfg.max_entries
-        if over_bytes or over_entries:
-            # When other tasks have live entries in cache, only protect proven
-            # (reused/returning) segments from the current request so unproven
-            # one-shot bursts cannot evict another task's active working set.
-            has_other_live_tasks = any(
-                th != result.task_hash
-                and any(
-                    max(0, t.request_count - e.last_used_task_req) == 0
-                    for e in t.entries.values()
-                )
-                for th, t in self._tasks.items()
-            )
-            protected_keys = {
-                (result.task_hash, s.msg_hash)
-                for s in result.segments
-                if s.msg_hash
-                and (
-                    not has_other_live_tasks
-                    or self._ghost_freq.get((result.task_hash, s.msg_hash), 1) >= 2
-                )
-            }
-            hard_bytes = cfg.max_bytes if cfg.max_bytes > 0 else None
-            soft_bytes = (
-                int(hard_bytes * cfg.target_ratio) if hard_bytes is not None else None
-            )
-            hard_entries = cfg.max_entries if cfg.max_entries > 0 else None
-            soft_entries = (
-                max(1, int(hard_entries * cfg.target_ratio))
-                if hard_entries is not None
-                else None
-            )
-            prune_res = self._prune_internal(
-                soft_bytes=soft_bytes,
-                hard_bytes=hard_bytes,
-                soft_entries=soft_entries,
-                hard_entries=hard_entries,
-                protected_keys=protected_keys,
-                include_pinned=False,
-                now_mono=now_mono,
-            )
-
-        store_ms = (time.perf_counter() - t_store_start) * 1000.0
-        fin_res = self._finalize_snapshot(
-            result.task_hash,
-            stored_entries=len(stored_sizes),
-            stored_bytes=stored_bytes,
-            stored_sizes=stored_sizes,
-            stored_timestamps=stored_timestamps,
-            prune_res=prune_res,
-            rotate_ms=rotate_ms,
-            serialize_ms=serialize_ms,
-            store_ms=store_ms,
-        )
-        if logger.isEnabledFor(logging.INFO):
-            mib = 1024.0 * 1024.0
-            max_mib_str = f"/{cfg.max_bytes / mib:.1f}MiB" if cfg.max_bytes > 0 else ""
-            logger.info(
-                "[cache task=%s] admit stored=%d (+%.2fMiB) skipped(admit=%d swa=%d size=%d) "
-                "evicted=%d (-%.2fMiB) | total=%d entries %.2fMiB%s (pressure=%.3f) "
-                "store=%.1fms prune=%.1fms",
-                result.task_hash[:12] if result.task_hash else "-",
-                fin_res.stored_entries,
-                fin_res.stored_bytes / mib,
-                skipped_admission,
-                skipped_swa,
-                skipped_oversized,
-                fin_res.evicted_entries,
-                fin_res.evicted_bytes / mib,
-                fin_res.cache_total_entries,
-                fin_res.cache_total_bytes / mib,
-                max_mib_str,
-                fin_res.cache_pressure,
-                store_ms,
-                fin_res.cache_prune_ms,
-                extra={
-                    "covas_event": {
-                        "type": "cache_admit",
-                        "mode": "rerope",
-                        "task_hash": result.task_hash,
-                        "task_tag": result.task_hash[:12] if result.task_hash else "-",
-                        "stored_entries": fin_res.stored_entries,
-                        "stored_bytes": fin_res.stored_bytes,
-                        "skipped_admission": skipped_admission,
-                        "skipped_swa": skipped_swa,
-                        "skipped_oversized": skipped_oversized,
-                        "evicted_entries": fin_res.evicted_entries,
-                        "evicted_bytes": fin_res.evicted_bytes,
-                        "evicted_ids": prune_res.evicted_ids if prune_res is not None else [],
-                        "stored_items": stored_items,
-                        "total_entries": fin_res.cache_total_entries,
-                        "total_bytes": fin_res.cache_total_bytes,
-                        "max_bytes": cfg.max_bytes,
-                        "pressure": round(fin_res.cache_pressure, 4),
-                        "store_ms": round(store_ms, 2),
-                        "prune_ms": round(fin_res.cache_prune_ms, 2),
-                    }
-                },
-            )
-        return fin_res
-
-    def clear(self, seq_id: int | None = None, task_hash: str | None = None) -> None:
-        if task_hash is not None:
-            removed_task = self._tasks.pop(task_hash, None)
-            if removed_task is not None:
-                for entry in removed_task.entries.values():
-                    entry.release()
-            for k in [k for k in self._ghost_freq if k[0] == task_hash]:
-                self._ghost_freq.pop(k, None)
-            return
-        if seq_id is not None:
-            self._validate_seq_id(seq_id)
-            self._ctx.kv_seq_rm(seq_id, -1, -1)
-            return
-        self._ctx.kv_clear(False)
-        for task in self._tasks.values():
-            for entry in task.entries.values():
-                entry.release()
-        self._tasks.clear()
-        self._ghost_freq.clear()
-
-    def stats(self) -> dict[str, Any]:
-        now_mono = self._monotonic_clock()
-        total_entries, total_bytes = self._total_cache_usage()
-        pressure = self._pressure_for(
-            total_entries,
-            total_bytes,
-            self._pruning.max_bytes,
-            self._pruning.max_entries,
-        )
-        hit_ratio = (
-            self._total_cached_tokens / self._total_prompt_tokens
-            if self._total_prompt_tokens > 0
-            else 0.0
-        )
-
-        tasks_out: dict[str, Any] = {}
-        blocks_raw: list[tuple[int, float, dict[str, Any]]] = []
-        for thash, task in self._tasks.items():
-            t_tag = thash[:12] if thash else "-"
-            for entry in task.entries.values():
-                blocks_raw.append(
-                    (
-                        entry.insert_order,
-                        entry.first_inserted_mono,
-                        {
-                            "id": f"{thash}:{entry.msg_hash}",
-                            "task_hash": thash,
-                            "task_tag": t_tag,
-                            "msg_hash": entry.msg_hash,
-                            "name": entry.name or entry.role,
-                            "role": entry.role,
-                            "n_tokens": entry.n_tokens,
-                            "size_bytes": entry.size_bytes,
-                            "storage": entry.storage,
-                            "reuse_count": entry.reuse_count,
-                            "pinned": entry.pinned,
-                            "insert_order": entry.insert_order,
-                        },
-                    )
-                )
-            tasks_out[thash] = {
-                "task_hash": thash,
-                "request_count": task.request_count,
-                "entry_count": len(task.entries),
-                "size_bytes": task.size_bytes,
-                "total_prompt_tokens": task.total_prompt_tokens,
-                "total_cached_tokens": task.total_cached_tokens,
-                "first_inserted_at": task.first_inserted_at,
-                "last_used_at": task.last_used_at,
-                "evicted_entries": task.evicted_entries,
-                "evicted_bytes": task.evicted_bytes,
-                "entries": [
-                    {
-                        "msg_hash": entry.msg_hash,
-                        "name": entry.name,
-                        "role": entry.role,
-                        "n_tokens": entry.n_tokens,
-                        "base_pos": entry.base_pos,
-                        "size_bytes": entry.size_bytes,
-                        "storage": entry.storage,
-                        "reuse_count": entry.reuse_count,
-                        "first_inserted_at": entry.first_inserted_at,
-                        "last_used_at": entry.last_used_at,
-                        "insert_order": entry.insert_order,
-                        "age_seconds": round(max(0.0, now_mono - entry.first_inserted_mono), 6),
-                        "idle_seconds": round(max(0.0, now_mono - entry.last_used_mono), 6),
-                        "retention_score": round(
-                            self.entry_retention_score(
-                                entry,
-                                now_mono=now_mono,
-                                access_seq=self._access_seq,
-                            ),
-                            6,
-                        ),
-                        "pinned": entry.pinned,
-                    }
-                    for entry in task.entries.values()
-                ],
-            }
-
-        blocks_raw.sort(key=lambda item: (item[0], item[1]))
-        blocks_out = [item[2] for item in blocks_raw]
-        total_ram_bytes = sum(
-            entry.ram_bytes for task in self._tasks.values() for entry in task.entries.values()
-        )
-        total_vram_bytes = sum(
-            entry.vram_bytes for task in self._tasks.values() for entry in task.entries.values()
-        )
-
-        return {
-            "mode": "rerope",
-            "storage": self._storage,
-            "ram_bytes": total_ram_bytes,
-            "vram_bytes": total_vram_bytes,
-            "n_ctx": self._ctx.n_ctx,
-            "n_ctx_seq": self._ctx.n_ctx_seq,
-            "n_seq_max": self._ctx.n_seq_max,
-            "kv_unified": self._ctx.kv_unified,
-            "memory_can_shift": self._ctx.memory_can_shift(),
-            "max_tokens_per_chunk": self._max_tokens_per_chunk,
-            "task_count": len(self._tasks),
-            "total_entries": total_entries,
-            "total_bytes": total_bytes,
-            "max_bytes": self._pruning.max_bytes,
-            "max_entries": self._pruning.max_entries,
-            "target_ratio": self._pruning.target_ratio,
-            "cache_pressure": round(pressure, 4),
-            "total_evicted_entries": self._total_evicted_entries,
-            "total_evicted_bytes": self._total_evicted_bytes,
-            "prune_count": self._prune_count,
-            "requests_prepared": self._requests_prepared,
-            "total_prompt_tokens": self._total_prompt_tokens,
-            "total_cached_tokens": self._total_cached_tokens,
-            "cache_hit_ratio": hit_ratio,
-            "policy": {
-                "recency_weight": self._pruning.recency_weight,
-                "frequency_weight": self._pruning.frequency_weight,
-                "recency_half_life_seconds": self._pruning.recency_half_life_seconds,
-                "recency_half_life_requests": self._pruning.recency_half_life_requests,
-                "min_age_seconds": self._pruning.min_age_seconds,
-                "pin_task_root": self._pruning.pin_task_root,
-            },
-            "blocks": blocks_out,
-            "tasks": tasks_out,
-        }

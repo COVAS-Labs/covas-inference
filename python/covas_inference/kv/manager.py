@@ -3,10 +3,10 @@ from __future__ import annotations
 import array
 import hashlib
 import logging
-import math
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, Protocol, runtime_checkable
 
 from covas_inference import _native
@@ -22,6 +22,7 @@ from covas_inference.kv.types import (
     SegmentCacheEvent,
     SlotCheckpoint,
     load_seq_state,
+    retention_score,
     save_seq_state,
     state_size_bytes,
 )
@@ -186,6 +187,10 @@ class PrefixKvCacheManager:
                 and not self._is_swa_window_valid(ckpt.pos_min, ckpt.n_tokens)
             ):
                 continue
+            if ckpt.last_used_seq != self._access_seq:
+                ckpt.last_used_seq = self._access_seq
+                ckpt.last_used_mono = self._monotonic_clock()
+                ckpt.reuse_count += 1
             if best is None or ckpt.n_tokens > best.n_tokens:
                 best = ckpt
         return best
@@ -202,10 +207,13 @@ class PrefixKvCacheManager:
             n_tok = snap.n_tokens
             if n_tok <= 0 or n_tok > max_tokens:
                 continue
-            if best is not None and n_tok <= best.n_tokens:
-                continue
             if tokens[:n_tok] == snap.tokens:
-                best = snap
+                snap.reuse_count += 1
+                snap.last_used_seq = self._access_seq
+                snap.last_used_at = self._wall_clock()
+                snap.last_used_mono = self._monotonic_clock()
+                if best is None or n_tok > best.n_tokens:
+                    best = snap
         return best
 
     def _restore_slot_checkpoint(self, slot: KvSlotState, ckpt: SlotCheckpoint) -> bool:
@@ -251,14 +259,6 @@ class PrefixKvCacheManager:
             slot.checkpoints.clear()
             return False
 
-        now = self._wall_clock()
-        mono = self._monotonic_clock()
-        self._access_seq += 1
-        snap.reuse_count += 1
-        snap.last_used_at = now
-        snap.last_used_mono = mono
-        snap.last_used_seq = self._access_seq
-
         slot.tokens = list(snap.tokens)
         slot.checkpoints.clear()
         self._snapshots_restored += 1
@@ -279,8 +279,6 @@ class PrefixKvCacheManager:
         # Skip if we already have an identical-length checkpoint for this slot.
         for existing in slot.checkpoints:
             if existing.n_tokens == n_tokens:
-                if pinned:
-                    existing.pinned = True
                 return existing
 
         state_bytes = save_seq_state(
@@ -292,6 +290,7 @@ class PrefixKvCacheManager:
         if state_size_bytes(state_bytes) == 0:
             return None
 
+        mono = self._monotonic_clock()
         ckpt = SlotCheckpoint(
             n_tokens=n_tokens,
             pos_min=bounds.pos_min,
@@ -299,7 +298,10 @@ class PrefixKvCacheManager:
             state_bytes=state_bytes,
             flags=_native.STATE_SEQ_FLAG_PARTIAL_ONLY,
             created_at=self._wall_clock(),
-            pinned=pinned,
+            first_inserted_mono=mono,
+            last_used_mono=mono,
+            first_inserted_seq=self._access_seq,
+            last_used_seq=self._access_seq,
         )
         slot.checkpoints.append(ckpt)
         slot.checkpoints.sort(key=lambda c: c.n_tokens)
@@ -313,12 +315,12 @@ class PrefixKvCacheManager:
             slot.checkpoints.clear()
             return
         while len(slot.checkpoints) > limit:
-            # Prefer dropping the oldest non-pinned checkpoint; keep pinned and newest checkpoints.
-            drop_idx = next(
-                (idx for idx, ckpt in enumerate(slot.checkpoints) if not ckpt.pinned),
-                0,
+            now = self._monotonic_clock()
+            dropped = min(
+                slot.checkpoints,
+                key=lambda e: retention_score(e, self._pruning, self._access_seq, now),
             )
-            dropped = slot.checkpoints.pop(drop_idx)
+            slot.checkpoints.remove(dropped)
             dropped.release()
 
     def capture_prefix_snapshot(
@@ -342,15 +344,12 @@ class PrefixKvCacheManager:
         prefix_hash = _hash_tokens(slot.tokens)
         now = self._wall_clock()
         mono = self._monotonic_clock()
-        self._access_seq += 1
 
         existing = self._snapshots.get(prefix_hash)
         if existing is not None:
             existing.last_used_at = now
             existing.last_used_mono = mono
             existing.last_used_seq = self._access_seq
-            if pinned and self._pruning.pin_task_root:
-                existing.pinned = True
             return existing
 
         state_bytes = save_seq_state(
@@ -377,7 +376,6 @@ class PrefixKvCacheManager:
             last_used_mono=mono,
             first_inserted_seq=self._access_seq,
             last_used_seq=self._access_seq,
-            pinned=bool(pinned and self._pruning.pin_task_root),
         )
         self._snapshots[prefix_hash] = entry
         self._snapshots_stored += 1
@@ -399,29 +397,6 @@ class PrefixKvCacheManager:
     def cache_pressure(self) -> float:
         total_entries, total_bytes = self._total_snapshot_usage()
         return self._pressure_for(total_entries, total_bytes)
-
-    def _snapshot_retention_score(self, entry: PrefixSnapshotEntry, now_mono: float) -> float:
-        cfg = self._pruning
-        idle_s = max(0.0, now_mono - entry.last_used_mono)
-        idle_reqs = max(0, self._access_seq - entry.last_used_seq)
-
-        time_recency = (
-            math.pow(0.5, idle_s / cfg.recency_half_life_seconds)
-            if cfg.recency_half_life_seconds > 0.0
-            else 1.0
-        )
-        req_recency = (
-            math.pow(0.5, idle_reqs / cfg.recency_half_life_requests)
-            if cfg.recency_half_life_requests > 0
-            else 1.0
-        )
-        recency = 0.5 * (time_recency + req_recency)
-
-        age_s = max(1.0, now_mono - entry.first_inserted_mono)
-        hits_per_min = entry.reuse_count / (age_s / 60.0)
-        freq_score = math.log1p(entry.reuse_count) + 0.5 * math.log1p(hits_per_min)
-
-        return cfg.recency_weight * recency + cfg.frequency_weight * freq_score
 
     def _prune_snapshots(
         self,
@@ -467,11 +442,11 @@ class PrefixKvCacheManager:
         candidates = [
             entry
             for entry in self._snapshots.values()
-            if (task_hash is None or entry.task_hash == task_hash) and not entry.pinned
+            if task_hash is None or entry.task_hash == task_hash
         ]
         candidates.sort(
             key=lambda e: (
-                self._snapshot_retention_score(e, now_mono),
+                retention_score(e, self._pruning, self._access_seq, now_mono),
                 e.last_used_seq,
                 e.last_used_mono,
                 e.prefix_hash,
@@ -549,19 +524,19 @@ class PrefixKvCacheManager:
             slot.tokens.clear()
             slot.checkpoints.clear()
         else:
+            self._access_seq += 1
             # 1. Inspect live slot state.
             live_valid = not bounds.empty and bounds.pos_max >= 0 and bool(slot.tokens)
             if live_valid:
                 valid_kv_len = max(0, bounds.pos_max + 1)
                 if valid_kv_len < len(slot.tokens):
                     slot.tokens = slot.tokens[:valid_kv_len]
-                    slot.checkpoints = [
-                        c for c in slot.checkpoints if c.n_tokens <= valid_kv_len
-                    ]
+                    slot.checkpoints = [c for c in slot.checkpoints if c.n_tokens <= valid_kv_len]
 
             lcp = _longest_common_prefix(slot.tokens, tokens) if live_valid else 0
             target_common = min(lcp, max_reusable)
 
+            best_ckpt = self._find_best_slot_checkpoint(slot, target_common)
             # Check if live slot can directly serve `target_common` without checkpoint restore.
             direct_ok = False
             if live_valid and target_common > 0:
@@ -616,11 +591,6 @@ class PrefixKvCacheManager:
 
             # Otherwise, pick the best recovery between in-slot partial checkpoint and RAM snapshot.
             if not used_direct:
-                best_ckpt = (
-                    self._find_best_slot_checkpoint(slot, target_common)
-                    if (live_valid and self._enable_checkpoints and target_common > 0)
-                    else None
-                )
                 ckpt_len = best_ckpt.n_tokens if best_ckpt is not None else 0
                 snap_len = best_snap.n_tokens if best_snap is not None else 0
 
@@ -670,68 +640,30 @@ class PrefixKvCacheManager:
         self,
         prompt: CompiledPrompt,
         start_pos: int,
-    ) -> list[tuple[int, str, bool, bool, bool]]:
-        """Return sorted list of `(end_pos, label, pinned, capture_partial, capture_snapshot)`.
-
-        Boundaries are strictly > `start_pos` and <= `len(prompt.tokens)`.
-        """
-        total_len = len(prompt.tokens)
-        if not prompt.segments:
-            return [
-                (
-                    total_len,
-                    "prompt_end",
-                    False,
-                    self._enable_checkpoints and self._needs_partial_checkpoints,
-                    self._enable_prefix_snapshots and self._snapshot_last_cacheable,
-                )
-            ]
-
-        boundaries: dict[int, tuple[str, bool, bool, bool]] = {}
+    ) -> list[tuple[int, str, bool, bool]]:
+        """Choose boundaries for rollback and full snapshots. All are evictable."""
+        total = len(prompt.tokens)
+        partial = self._enable_checkpoints and self._needs_partial_checkpoints
+        snapshot = self._enable_prefix_snapshots
+        boundaries: dict[int, tuple[str, bool, bool]] = {}
+        last = None
         pos = 0
-        pinned_end = 0
-        in_pinned_prefix = True
-        cacheable_ends: list[tuple[int, str]] = []
-
-        for seg in prompt.segments:
+        for i, seg in enumerate(prompt.segments):
             pos += len(seg.tokens)
-            if in_pinned_prefix and seg.pinned and seg.cacheable:
-                pinned_end = pos
-            else:
-                in_pinned_prefix = False
-            if seg.cacheable and pos < total_len:
-                cacheable_ends.append((pos, seg.name or seg.role or "segment"))
-
-        # 1. Pinned prefix boundary (e.g. system prompt / tools): partial + full snapshot.
-        if pinned_end > start_pos and pinned_end < total_len:
-            cap_partial = self._enable_checkpoints and self._needs_partial_checkpoints
-            cap_snap = self._enable_prefix_snapshots
-            if cap_partial or cap_snap:
-                boundaries[pinned_end] = ("pinned_prefix", True, cap_partial, cap_snap)
-
-        # 2. Last cacheable segment boundary (right before generation prompt):
-        #    partial checkpoint for SWA/recurrent rollback; full snapshot only if opted in.
-        if cacheable_ends:
-            last_pos, last_label = cacheable_ends[-1]
-            if last_pos > start_pos and last_pos < total_len and last_pos not in boundaries:
-                cap_partial = self._enable_checkpoints and self._needs_partial_checkpoints
-                cap_snap = self._enable_prefix_snapshots and self._snapshot_last_cacheable
-                if cap_partial or cap_snap:
-                    boundaries[last_pos] = (last_label, False, cap_partial, cap_snap)
-
-        # 3. End of prompt (always decoded; capture partial checkpoint for next-turn rollback).
-        if total_len > start_pos and total_len not in boundaries:
-            boundaries[total_len] = (
-                "prompt_end",
-                False,
-                self._enable_checkpoints and self._needs_partial_checkpoints,
-                False,
+            if seg.cacheable and start_pos < pos < total:
+                if i == 0 and (partial or snapshot):
+                    boundaries[pos] = ("task_root", partial, snapshot)
+                last = (pos, seg.name or seg.role or "segment")
+        if last and (partial or (snapshot and self._snapshot_last_cacheable)):
+            boundaries.setdefault(
+                last[0], (last[1], partial, snapshot and self._snapshot_last_cacheable)
             )
-
-        return [
-            (end_pos, lbl, pinned, cap_partial, cap_snap)
-            for end_pos, (lbl, pinned, cap_partial, cap_snap) in sorted(boundaries.items())
-        ]
+        boundaries[total] = (
+            "prompt_end",
+            partial,
+            not prompt.segments and snapshot and self._snapshot_last_cacheable,
+        )
+        return [(end, *data) for end, data in sorted(boundaries.items())]
 
     def prefill(
         self,
@@ -834,10 +766,10 @@ class PrefixKvCacheManager:
         boundaries = (
             self._plan_capture_boundaries(prompt, plan.start_pos)
             if use_cache and (self._needs_partial_checkpoints or self._enable_prefix_snapshots)
-            else [(total_len, "prompt_end", False, False, False)]
+            else [(total_len, "prompt_end", False, False)]
         )
         if not boundaries or boundaries[-1][0] != total_len:
-            boundaries.append((total_len, "prompt_end", False, False, False))
+            boundaries.append((total_len, "prompt_end", False, False))
 
         cur_pos = plan.start_pos
         decode_ms = 0.0
@@ -848,7 +780,7 @@ class PrefixKvCacheManager:
         stored_timestamps: dict[str, tuple[float, float]] = {}
         step_size = max(1, int(getattr(self._ctx, "n_batch", total_len) or total_len))
 
-        for end_pos, label, pinned, cap_partial, cap_snap in boundaries:
+        for end_pos, label, cap_partial, cap_snap in boundaries:
             if end_pos <= cur_pos:
                 continue
             chunk = tokens[cur_pos:end_pos]
@@ -925,7 +857,7 @@ class PrefixKvCacheManager:
             if use_cache:
                 if cap_partial:
                     t_ser = time.perf_counter()
-                    self.capture_checkpoint(seq_id, pinned=pinned)
+                    self.capture_checkpoint(seq_id)
                     serialize_ms += (time.perf_counter() - t_ser) * 1000.0
                 if cap_snap:
                     t_ser = time.perf_counter()
@@ -934,7 +866,6 @@ class PrefixKvCacheManager:
                         seq_id,
                         task_hash=prompt.task_hash,
                         label=label,
-                        pinned=pinned,
                     )
                     serialize_ms += (time.perf_counter() - t_ser) * 1000.0
                     if snap is not None and len(self._snapshots) > prev_count:
@@ -1220,19 +1151,7 @@ class PrefixKvCacheManager:
         hi = len(src_slot.tokens) if p1 < 0 else min(p1, len(src_slot.tokens))
         dst_slot.tokens = list(src_slot.tokens[lo:hi]) if lo < hi else []
         dst_slot.checkpoints = (
-            [
-                SlotCheckpoint(
-                    n_tokens=c.n_tokens,
-                    pos_min=c.pos_min,
-                    pos_max=c.pos_max,
-                    state_bytes=c.state_bytes,
-                    flags=c.flags,
-                    created_at=c.created_at,
-                    pinned=c.pinned,
-                )
-                for c in src_slot.checkpoints
-                if lo == 0 and c.n_tokens <= hi
-            ]
+            [replace(c) for c in src_slot.checkpoints if lo == 0 and c.n_tokens <= hi]
             if lo < hi
             else []
         )
@@ -1272,9 +1191,7 @@ class PrefixKvCacheManager:
 
     def clear(self, seq_id: int | None = None, task_hash: str | None = None) -> None:
         if task_hash is not None and seq_id is None:
-            to_delete = [
-                h for h, entry in self._snapshots.items() if entry.task_hash == task_hash
-            ]
+            to_delete = [h for h, entry in self._snapshots.items() if entry.task_hash == task_hash]
             for h in to_delete:
                 rem = self._snapshots.pop(h, None)
                 if rem is not None:

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from covas_inference import _native
 from covas_inference.kv import PrefixKvCacheManager
-from covas_inference.prompt import DefaultPromptPipeline
+from covas_inference.prompt import DefaultPromptPipeline, hash_message
 
 from tests.helpers.tiny_gguf import write_tiny_llama_gguf
 
@@ -37,7 +37,7 @@ def test_default_prompt_pipeline_segmentation(
     assert "<|im_start|>assistant" in compiled.formatted_text
     assert len(compiled.tokens) > 0
     assert len(compiled.segments) == 3
-    assert compiled.segments[0].pinned is True
+    assert compiled.segments[0].pinned is False
     assert compiled.segments[-1].cacheable is False
 
     reconstructed = [tok for seg in compiled.segments for tok in seg.tokens]
@@ -46,6 +46,23 @@ def test_default_prompt_pipeline_segmentation(
     raw = pipeline.compile_text("hello raw", add_special=True)
     assert raw.metadata["mode"] == "completion"
     assert len(raw.tokens) > 0
+
+
+def test_task_identity_uses_source_message_before_rendering(
+    tiny_model_and_ctx: tuple[_native.Model, _native.Context],
+) -> None:
+    model, _ = tiny_model_and_ctx
+    pipeline = DefaultPromptPipeline(model)
+    user = {"role": "user", "content": "Help"}
+    system = {"role": "system", "content": "Navigate"}
+    first = pipeline.compile_chat([system, user])
+    alternate = pipeline.compile_chat(
+        [system, user],
+        custom_template="Other template {{ messages[-1].content }}",
+    )
+    assert first.tokens != alternate.tokens
+    assert first.task_hash == alternate.task_hash == hash_message("system", "Navigate")
+    assert pipeline.compile_chat([user]).task_hash == hash_message("user", "Help")
 
 
 def test_prefix_kv_cache_manager_lifecycle(

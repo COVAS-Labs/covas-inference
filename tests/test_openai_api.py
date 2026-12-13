@@ -433,7 +433,7 @@ async def test_openai_rerope_timestamps_pressure_and_prune_endpoint(tmp_path: Pa
             assert status["max_entries"] == 4
             task_hash = hash_message(sys_msg["role"], sys_msg["content"])
             task_entries = {e["msg_hash"]: e for e in status["tasks"][task_hash]["entries"]}
-            assert task_entries[task_hash]["pinned"] is True
+            assert task_entries[task_hash]["pinned"] is False
             assert "retention_score" in task_entries[task_hash]
 
             bad = await client.post("/v1/kv/prune", json={"max_entries": -1})

@@ -49,7 +49,7 @@ class ServerSettings(BaseSettings):
     kv_cache_recency_half_life_seconds: float = 300.0
     kv_cache_recency_half_life_requests: int = 32
     kv_cache_min_age_seconds: float = 0.0
-    kv_cache_pin_task_root: bool = True
+    kv_cache_pin_task_root: bool = False
 
     chat_template: str = ""
     default_max_tokens: int = 512

@@ -508,6 +508,9 @@ std::shared_ptr<StateBlob> Context::state_seq_save_blob(
         if (llama_get_memory(ctx_) != nullptr) {
             kv_update(false);
         }
+        // Device snapshots bypass llama_state_seq_get_data_ext's synchronization.
+        // Wait for pending decode and RoPE writes before copying the KV tensors.
+        llama_synchronize(ctx_);
         llama_state_device* dev = llama_state_seq_save_device(ctx_, seq_id, flags);
         if (dev == nullptr) {
             throw std::runtime_error("Failed to save on-device sequence state blob");
@@ -530,6 +533,7 @@ size_t Context::state_seq_load_blob(
         throw std::invalid_argument("StateBlob is empty or already released");
     }
     if (blob.raw_device() != nullptr) {
+        llama_synchronize(ctx_);
         const bool ok = llama_state_seq_load_device(ctx_, dest_seq_id, blob.raw_device(), flags);
         if (!ok) {
             throw std::runtime_error("Failed to restore on-device sequence state blob");

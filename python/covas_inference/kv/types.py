@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -93,7 +94,7 @@ class CachePruningConfig:
     recency_half_life_seconds: float = 300.0
     recency_half_life_requests: int = 32
     min_age_seconds: float = 0.0
-    pin_task_root: bool = True
+    pin_task_root: bool = False  # Legacy setting, ignored for chunk caches.
 
     def __post_init__(self) -> None:
         if self.max_bytes < 0:
@@ -140,6 +141,11 @@ class SlotCheckpoint:
     flags: int = 0
     created_at: float = 0.0
     pinned: bool = False
+    first_inserted_mono: float = 0.0
+    last_used_mono: float = 0.0
+    first_inserted_seq: int = 0
+    last_used_seq: int = 0
+    reuse_count: int = 0
 
     @property
     def size_bytes(self) -> int:
@@ -185,7 +191,7 @@ class PrefixSnapshotEntry:
     last_used_mono: float = 0.0
     first_inserted_seq: int = 0
     last_used_seq: int = 0
-    last_used_task_req: int = 0
+    chunk_hashes: tuple[str, ...] = ()
     pinned: bool = False
     insert_order: int = 0
 
@@ -284,6 +290,7 @@ class PrefillResult:
     aborted: bool = False
     new_segments: list[tuple[PromptSegment, int, int]] = field(default_factory=list)
     pre_serialized_kv: dict[str, KvStateData] = field(default_factory=dict)
+    checkpoints: list[CachedMessageEntry] = field(default_factory=list)
     segments: list[SegmentCacheEvent] = field(default_factory=list)
     cache_restore_ms: float = 0.0
     cache_rerope_ms: float = 0.0
@@ -328,7 +335,7 @@ class CachedMessageEntry:
     last_used_mono: float = 0.0
     first_inserted_seq: int = 0
     last_used_seq: int = 0
-    last_used_task_req: int = 0
+    chunk_hashes: tuple[str, ...] = ()
     pinned: bool = False
     name: str = ""
     insert_order: int = 0
@@ -390,3 +397,27 @@ class TaskKvCache:
     @property
     def created_at(self) -> float:
         return self.first_inserted_at
+
+
+def retention_score(
+    entry: CachedMessageEntry | SlotCheckpoint | PrefixSnapshotEntry,
+    cfg: CachePruningConfig,
+    seq: int,
+    now: float,
+) -> float:
+    """Decay by elapsed time or request count and reward reuse per lifetime window."""
+
+    def windows(since: float, request: int) -> float:
+        seconds = cfg.recency_half_life_seconds
+        requests = cfg.recency_half_life_requests
+        return max(
+            0.0,
+            (now - since) / seconds if seconds else 0.0,
+            (seq - request) / requests if requests else 0.0,
+        )
+
+    idle = windows(entry.last_used_mono, entry.last_used_seq)
+    age = max(1.0, windows(entry.first_inserted_mono, entry.first_inserted_seq))
+    return 2.0 ** (-min(idle, 500.0)) * (
+        cfg.recency_weight + cfg.frequency_weight * math.log2(1.0 + entry.reuse_count / age)
+    )
