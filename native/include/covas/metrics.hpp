@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -53,6 +54,7 @@ private:
     uint64_t evicted_bytes_ = 0;
     uint64_t evicted_entries_ = 0;
     std::vector<double> ttfb_samples_ms_;
+    std::deque<RequestMetricRecord> recent_;
 };
 
 } // namespace covas

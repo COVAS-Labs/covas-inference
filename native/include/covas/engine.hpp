@@ -44,6 +44,7 @@ struct EngineConfig {
     std::string type_k = "q8_0";
     std::string type_v = "q8_0";
 
+    bool kv_cache_enabled = true;
     std::string kv_cache_mode = "auto";      // "auto" | "rerope" | "prefix"
     std::string kv_cache_storage = "ram";    // "ram" | "vram"
     std::optional<uint64_t> kv_cache_max_bytes; // nullopt = auto-size, 0 = unlimited
@@ -112,6 +113,7 @@ public:
 
 private:
     int32_t resolve_reasoning_budget(const std::string& effort, bool enable_thinking) const;
+    void refresh_kv_snapshot_locked() const;
 
     EngineConfig config_;
     std::string model_id_;
@@ -123,6 +125,8 @@ private:
     KvMemoryProfile profile_;
     MetricsCollector metrics_;
     mutable std::mutex engine_mu_;
+    mutable std::mutex snapshot_mu_;
+    mutable std::string last_kv_status_json_ = "{}";
 };
 
 } // namespace covas

@@ -686,6 +686,17 @@ FinalizeResult ReRopeKvCacheManager::finalize_request(
                     : 1;
             }
             pr = prune(tgt_b, tgt_e);
+            // If still over budget because all remaining entries are pinned, retire oldest pinned entries too.
+            auto [rem_e, rem_b] = total_usage();
+            if ((pruning_.max_bytes > 0 && rem_b + pending_bytes > pruning_.max_bytes) ||
+                (pruning_.max_entries > 0 && rem_e + pending.size() > pruning_.max_entries)) {
+                const auto pr_pin = prune(tgt_b, tgt_e, "", /*include_pinned=*/true);
+                pr.evicted_entries += pr_pin.evicted_entries;
+                pr.evicted_bytes += pr_pin.evicted_bytes;
+                pr.prune_ms += pr_pin.prune_ms;
+                pr.evicted_hashes.insert(pr.evicted_hashes.end(), pr_pin.evicted_hashes.begin(), pr_pin.evicted_hashes.end());
+                pr.evicted_ids.insert(pr.evicted_ids.end(), pr_pin.evicted_ids.begin(), pr_pin.evicted_ids.end());
+            }
         }
     }
 
@@ -708,20 +719,17 @@ FinalizeResult ReRopeKvCacheManager::finalize_request(
             if (git->second.first_inserted_mono > 0.0) first_mono = git->second.first_inserted_mono;
             if (git->second.first_inserted_seq > 0) first_seq = git->second.first_inserted_seq;
         }
-        // If it still doesn't fit after eviction, keep its hash/counter/timestamps in ghosts_
-        // so repeated appearances count up until it earns a spot.
-        if (!pa.is_pinned) {
-            if ((pruning_.max_bytes > 0 && after_b + pa.sz > pruning_.max_bytes) ||
-                (pruning_.max_entries > 0 && after_e + 1 > pruning_.max_entries)) {
-                if (pa.blob) pa.blob->release();
-                Entry ghost_e{
-                    pa.hash, pa.name, pa.role, {}, nullptr,
-                    pa.start_pos, restored_reuse, first_at, now_wall, first_mono, now_mono,
-                    first_seq, access_seq_, task_ref.request_count, false, 0
-                };
-                record_ghost(result.task_hash, ghost_e);
-                continue;
-            }
+        // Enforce total cache budget for ALL entries (including pinned) so budget is never exceeded.
+        if ((pruning_.max_bytes > 0 && after_b + pa.sz > pruning_.max_bytes) ||
+            (pruning_.max_entries > 0 && after_e + 1 > pruning_.max_entries)) {
+            if (pa.blob) pa.blob->release();
+            Entry ghost_e{
+                pa.hash, pa.name, pa.role, {}, nullptr,
+                pa.start_pos, restored_reuse, first_at, now_wall, first_mono, now_mono,
+                first_seq, access_seq_, task_ref.request_count, false, 0
+            };
+            record_ghost(result.task_hash, ghost_e);
+            continue;
         }
         ghosts_.erase(gkey);
         ++insert_order_;

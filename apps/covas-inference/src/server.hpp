@@ -53,7 +53,7 @@ private:
     std::atomic<bool> running_{false};
 
     mutable std::mutex engine_mu_;
-    covas_engine_t* engine_ = nullptr;
+    std::shared_ptr<covas_engine_t> engine_;
     std::string active_config_json_;
     std::string model_id_;
     int64_t started_at_ = 0;

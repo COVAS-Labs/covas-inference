@@ -54,6 +54,10 @@ void MetricsCollector::record(const RequestMetricRecord& rec) {
         }
         ttfb_samples_ms_.push_back(rec.ttfb_ms);
     }
+    recent_.push_back(rec);
+    while (recent_.size() > 64) {
+        recent_.pop_front();
+    }
 }
 
 void MetricsCollector::reset() {
@@ -74,6 +78,7 @@ void MetricsCollector::reset() {
     evicted_bytes_ = 0;
     evicted_entries_ = 0;
     ttfb_samples_ms_.clear();
+    recent_.clear();
 }
 
 std::string MetricsCollector::snapshot_json(const std::string& kv_stats_json) const {
@@ -95,12 +100,45 @@ std::string MetricsCollector::snapshot_json(const std::string& kv_stats_json) co
         : std::accumulate(ttfb_samples_ms_.begin(), ttfb_samples_ms_.end(), 0.0) /
               static_cast<double>(ttfb_samples_ms_.size());
 
+    const uint64_t requests_completed = requests_total_ >= requests_aborted_
+        ? (requests_total_ - requests_aborted_)
+        : 0;
+    const double ttfb_p50 = round2(percentile(ttfb_samples_ms_, 50.0));
+    const double ttfb_p95 = round2(percentile(ttfb_samples_ms_, 95.0));
+    const double ttfb_avg = round2(ttfb_mean);
+
+    json recent_arr = json::array();
+    for (const auto& r : recent_) {
+        const double r_hit = r.prompt_tokens > 0
+            ? round2(100.0 * static_cast<double>(r.cached_tokens) / static_cast<double>(r.prompt_tokens))
+            : 0.0;
+        recent_arr.push_back({
+            {"task_hash", r.task_hash},
+            {"prompt_tokens", r.prompt_tokens},
+            {"cached_tokens", r.cached_tokens},
+            {"decoded_tokens", r.decoded_tokens},
+            {"completion_tokens", r.completion_tokens},
+            {"cache_hit_pct", r_hit},
+            {"ttfb_ms", round2(r.ttfb_ms)},
+            {"prefill_total_ms", round2(r.prefill_total_ms)},
+            {"generation_ms", round2(r.generation_ms)},
+            {"aborted", r.aborted},
+        });
+    }
+
     json out = {
         {"requests_total", requests_total_},
         {"requests_aborted", requests_aborted_},
+        {"requests", {
+            {"total", requests_total_},
+            {"completed", requests_completed},
+            {"aborted", requests_aborted_},
+        }},
         {"tokens", {
             {"prompt_tokens", prompt_tokens_},
             {"cached_tokens", cached_tokens_},
+            {"prompt_total", prompt_tokens_},
+            {"cached_total", cached_tokens_},
             {"decoded_tokens", decoded_tokens_},
             {"completion_tokens", completion_tokens_},
             {"cache_hit_pct", round2(hit_pct)},
@@ -111,9 +149,14 @@ std::string MetricsCollector::snapshot_json(const std::string& kv_stats_json) co
             {"generation_tps", round2(tg_tps)},
         }},
         {"latency_ms", {
-            {"ttfb_p50", round2(percentile(ttfb_samples_ms_, 50.0))},
-            {"ttfb_p95", round2(percentile(ttfb_samples_ms_, 95.0))},
-            {"ttfb_mean", round2(ttfb_mean)},
+            {"ttfb_p50", ttfb_p50},
+            {"ttfb_p95", ttfb_p95},
+            {"ttfb_mean", ttfb_avg},
+            {"ttfb", {
+                {"p50", ttfb_p50},
+                {"p95", ttfb_p95},
+                {"mean", ttfb_avg},
+            }},
             {"cache_restore_total", round2(cache_restore_ms_)},
             {"cache_rerope_total", round2(cache_rerope_ms_)},
             {"cache_store_total", round2(cache_store_ms_)},
@@ -123,10 +166,16 @@ std::string MetricsCollector::snapshot_json(const std::string& kv_stats_json) co
             {"evicted_bytes", evicted_bytes_},
             {"evicted_entries", evicted_entries_},
         }},
+        {"recent", std::move(recent_arr)},
     };
     if (!kv_stats_json.empty()) {
         try {
-            out["cache"] = json::parse(kv_stats_json);
+            json c = json::parse(kv_stats_json);
+            const uint64_t tot_b = c.value("total_bytes", uint64_t{0});
+            const uint64_t max_b = c.value("max_bytes", uint64_t{0});
+            c["current_mib"] = round2(static_cast<double>(tot_b) / (1024.0 * 1024.0));
+            c["max_mib"] = max_b > 0 ? json(round2(static_cast<double>(max_b) / (1024.0 * 1024.0))) : json(0.0);
+            out["cache"] = std::move(c);
         } catch (...) {
         }
     }

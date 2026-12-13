@@ -65,9 +65,26 @@ void PrefixKvCacheManager::capture_checkpoint(int32_t seq_id, bool pinned) {
         return;
     }
     const int32_t n_tok = static_cast<int32_t>(slot.tokens.size());
+    const std::string phash = hash_tokens(slot.tokens);
     for (auto& c : slot.checkpoints) {
         if (c.n_tokens == n_tok) {
-            if (pinned) c.pinned = true;
+            if (c.prefix_hash == phash) {
+                if (pinned) c.pinned = true;
+                return;
+            }
+            // Equal-length checkpoint from a different branch: replace it.
+            auto blob = ctx_->state_seq_save_blob(seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, storage_);
+            if (!blob || blob->size_bytes() == 0) {
+                return;
+            }
+            if (c.blob) c.blob->release();
+            c.pos_min = b.pos_min;
+            c.pos_max = b.pos_max;
+            c.prefix_hash = phash;
+            c.blob = std::move(blob);
+            c.flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+            c.pinned = pinned;
+            ++checkpoints_captured_;
             return;
         }
     }
@@ -76,7 +93,7 @@ void PrefixKvCacheManager::capture_checkpoint(int32_t seq_id, bool pinned) {
         return;
     }
     slot.checkpoints.push_back(SlotCheckpoint{
-        n_tok, b.pos_min, b.pos_max, std::move(blob), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, pinned
+        n_tok, b.pos_min, b.pos_max, phash, std::move(blob), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, pinned
     });
     std::sort(slot.checkpoints.begin(), slot.checkpoints.end(), [](const auto& a, const auto& b) {
         return a.n_tokens < b.n_tokens;
@@ -155,6 +172,14 @@ PrefillResult PrefixKvCacheManager::prefill(
         return res;
     }
 
+    const int32_t max_ctx = static_cast<int32_t>(ctx_->n_ctx_seq());
+    if (n_total > max_ctx) {
+        throw std::invalid_argument(
+            "Prompt length (" + std::to_string(n_total) + " tokens) exceeds context size (" +
+            std::to_string(max_ctx) + " tokens). Increase Context Size in Setup."
+        );
+    }
+
     auto& slot = slots_[seq_id];
     slot.seq_id = seq_id;
     const double now_w = now_wall_s();
@@ -163,14 +188,23 @@ PrefillResult PrefixKvCacheManager::prefill(
     }
     slot.last_used_at = now_w;
 
+    auto discard_checkpoints_after = [&](int32_t keep_n) {
+        auto it = slot.checkpoints.begin();
+        while (it != slot.checkpoints.end()) {
+            if (it->n_tokens > keep_n) {
+                if (it->blob) it->blob->release();
+                it = slot.checkpoints.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+
     int32_t matched = 0;
     if (!use_cache) {
         ctx_->kv_seq_rm(seq_id, -1, -1);
         slot.tokens.clear();
-        for (auto& c : slot.checkpoints) {
-            if (c.blob) c.blob->release();
-        }
-        slot.checkpoints.clear();
+        discard_checkpoints_after(0);
     } else {
         const size_t max_lcp = std::min(slot.tokens.size(), tokens.size());
         size_t lcp = 0;
@@ -185,12 +219,16 @@ PrefillResult PrefixKvCacheManager::prefill(
             if (ctx_->kv_seq_rm(seq_id, static_cast<int32_t>(lcp), -1)) {
                 slot.tokens.resize(lcp);
                 matched = static_cast<int32_t>(lcp);
+                discard_checkpoints_after(matched);
             } else {
-                // Rollback via partial checkpoint if available
+                // Rollback via partial checkpoint whose prefix_hash matches tokens[0..n_tokens)
                 const SlotCheckpoint* best_ck = nullptr;
                 for (const auto& c : slot.checkpoints) {
-                    if (c.n_tokens <= static_cast<int32_t>(lcp)) {
-                        best_ck = &c;
+                    if (c.n_tokens > 0 && c.n_tokens <= static_cast<int32_t>(lcp)) {
+                        std::vector<int32_t> pref(tokens.begin(), tokens.begin() + c.n_tokens);
+                        if (c.prefix_hash == hash_tokens(pref)) {
+                            best_ck = &c;
+                        }
                     }
                 }
                 if (best_ck && best_ck->blob) {
@@ -200,10 +238,12 @@ PrefillResult PrefixKvCacheManager::prefill(
                     res.cache_restore_ms += elapsed_ms(t_r);
                     slot.tokens.resize(static_cast<size_t>(best_ck->n_tokens));
                     matched = best_ck->n_tokens;
+                    discard_checkpoints_after(matched);
                     ++checkpoints_restored_;
                 } else {
                     ctx_->kv_seq_rm(seq_id, -1, -1);
                     slot.tokens.clear();
+                    discard_checkpoints_after(0);
                     matched = 0;
                 }
             }
@@ -212,6 +252,7 @@ PrefillResult PrefixKvCacheManager::prefill(
         } else {
             ctx_->kv_seq_rm(seq_id, -1, -1);
             slot.tokens.clear();
+            discard_checkpoints_after(0);
             matched = 0;
         }
 
@@ -234,6 +275,7 @@ PrefillResult PrefixKvCacheManager::prefill(
                 res.cache_restore_ms += elapsed_ms(t_r);
                 slot.tokens = best_snap->tokens;
                 matched = static_cast<int32_t>(best_snap->tokens.size());
+                discard_checkpoints_after(0);
                 ++best_snap->reuse_count;
                 best_snap->last_used_at = now_w;
                 ++access_seq_;
@@ -266,6 +308,16 @@ PrefillResult PrefixKvCacheManager::prefill(
             if (rc == 2) {
                 res.aborted = true;
                 return false;
+            }
+            if (rc != 0) {
+                // Invalidate uncertain slot state so subsequent valid requests start cleanly.
+                ctx_->kv_seq_rm(seq_id, -1, -1);
+                slot.tokens.clear();
+                discard_checkpoints_after(0);
+                throw std::runtime_error(
+                    "Context KV cache full while prefilling " + std::to_string(n_total) +
+                    " tokens (n_ctx=" + std::to_string(max_ctx) + "). Increase Context Size in Setup."
+                );
             }
             slot.tokens.insert(slot.tokens.end(), slice.begin(), slice.end());
             res.decoded_tokens += next_p - pos;

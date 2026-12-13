@@ -330,6 +330,8 @@ private:
 
     struct RecrCheckpoint {
         std::string anchor_hash;
+        std::string prefix_hash;
+        std::vector<std::string> chunk_hashes;
         int32_t base_pos_end = 0;
         std::shared_ptr<StateBlob> blob;
         bool pinned = false;
@@ -351,6 +353,8 @@ private:
     void store_recr_checkpoint(
         const std::string& task_hash,
         const std::string& anchor_hash,
+        const std::string& prefix_hash,
+        std::vector<std::string> chunk_hashes,
         int32_t base_pos_end,
         std::shared_ptr<StateBlob> blob,
         bool pinned
@@ -462,6 +466,7 @@ private:
         int32_t n_tokens = 0;
         int32_t pos_min = 0;
         int32_t pos_max = -1;
+        std::string prefix_hash;
         std::shared_ptr<StateBlob> blob;
         uint32_t flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
         bool pinned = false;

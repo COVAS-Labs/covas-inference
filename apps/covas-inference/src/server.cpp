@@ -141,24 +141,69 @@ void AppServer::bump_metrics() {
     metrics_cv_.notify_all();
 }
 
+static json make_error_payload(const std::string& err_msg, int& http_status_out) {
+    const bool is_ctx_err =
+        err_msg.find("exceeds context size") != std::string::npos ||
+        err_msg.find("Context KV cache full") != std::string::npos;
+    const bool is_bad_req =
+        is_ctx_err ||
+        err_msg.find("Invalid") != std::string::npos ||
+        err_msg.find("invalid") != std::string::npos ||
+        err_msg.find("must be") != std::string::npos ||
+        err_msg.find("required") != std::string::npos;
+    http_status_out = is_bad_req ? 400 : 500;
+    json err_obj = {{"message", err_msg.empty() ? "Internal inference error" : err_msg}};
+    if (is_ctx_err) {
+        err_obj["type"] = "invalid_request_error";
+        err_obj["code"] = "context_length_exceeded";
+    } else if (is_bad_req) {
+        err_obj["type"] = "invalid_request_error";
+    } else {
+        err_obj["type"] = "server_error";
+    }
+    return json{{"error", err_obj}};
+}
+
 bool AppServer::start_engine(const std::string& config_json, std::string& err_out) {
+    // Validate model_path before unloading any currently running engine.
+    try {
+        const auto cfg_j = json::parse(config_json);
+        const std::string mp = cfg_j.value("model_path", "");
+        if (mp.empty()) {
+            err_out = "model_path is required";
+            return false;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(std::filesystem::path(mp), ec)) {
+            err_out = "Model file not found: " + mp;
+            return false;
+        }
+    } catch (const std::exception& e) {
+        err_out = std::string("Invalid engine config JSON: ") + e.what();
+        return false;
+    }
+
     std::lock_guard<std::mutex> lock(engine_mu_);
+    // Release old engine first to free VRAM; clear metadata immediately so a failed load
+    // never leaves stale model_id/config reported by /api/status.
     if (engine_) {
-        covas_engine_destroy(engine_);
-        engine_ = nullptr;
+        engine_.reset();
+        model_id_.clear();
+        active_config_json_.clear();
+        bump_metrics();
     }
     char* err = nullptr;
-    covas_engine_t* eng = covas_engine_create(config_json.c_str(), &err);
-    if (!eng) {
+    covas_engine_t* raw = covas_engine_create(config_json.c_str(), &err);
+    if (!raw) {
         err_out = take_c_string(err);
         if (err_out.empty()) {
             err_out = "Failed to initialize native engine";
         }
         return false;
     }
-    engine_ = eng;
+    engine_ = std::shared_ptr<covas_engine_t>(raw, covas_engine_destroy);
     active_config_json_ = config_json;
-    const std::string info_str = take_c_string(covas_engine_model_info_json(engine_));
+    const std::string info_str = take_c_string(covas_engine_model_info_json(engine_.get()));
     try {
         model_id_ = json::parse(info_str).value("id", "default");
     } catch (...) {
@@ -175,8 +220,7 @@ bool AppServer::start_engine(const std::string& config_json, std::string& err_ou
 void AppServer::stop_engine() {
     std::lock_guard<std::mutex> lock(engine_mu_);
     if (engine_) {
-        covas_engine_destroy(engine_);
-        engine_ = nullptr;
+        engine_.reset();
         model_id_.clear();
         active_config_json_.clear();
         bump_metrics();
@@ -327,9 +371,9 @@ int AppServer::start() {
         };
         if (engine_) {
             try {
-                out["model_info"] = json::parse(take_c_string(covas_engine_model_info_json(engine_)));
-                out["profile"] = json::parse(take_c_string(covas_engine_profile_json(engine_)));
-                out["kv_status"] = json::parse(take_c_string(covas_engine_kv_status_json(engine_)));
+                out["model_info"] = json::parse(take_c_string(covas_engine_model_info_json(engine_.get())));
+                out["profile"] = json::parse(take_c_string(covas_engine_profile_json(engine_.get())));
+                out["kv_status"] = json::parse(take_c_string(covas_engine_kv_status_json(engine_.get())));
             } catch (...) {
             }
         }
@@ -375,7 +419,7 @@ int AppServer::start() {
                 {"object", "model"},
                 {"created", started_at_},
                 {"owned_by", "covas-inference"},
-                {"meta", json::parse(take_c_string(covas_engine_model_info_json(engine_)))},
+                {"meta", json::parse(take_c_string(covas_engine_model_info_json(engine_.get())))},
             });
         }
         res.set_content(json{{"object", "list"}, {"data", data}}.dump(), "application/json");
@@ -389,12 +433,12 @@ int AppServer::start() {
             res.set_content(json{{"error", "No model loaded"}}.dump(), "application/json");
             return;
         }
-        res.set_content(take_c_string(covas_engine_profile_json(engine_)), "application/json");
+        res.set_content(take_c_string(covas_engine_profile_json(engine_.get())), "application/json");
     });
 
     svr.Post("/v1/chat/completions", [this](const httplib::Request& req, httplib::Response& res) {
         set_cors(res);
-        covas_engine_t* eng = nullptr;
+        std::shared_ptr<covas_engine_t> eng;
         std::string mid;
         {
             std::lock_guard<std::mutex> lock(engine_mu_);
@@ -432,20 +476,15 @@ int AppServer::start() {
                 }
             };
             const std::string out_str = take_c_string(
-                covas_engine_chat(eng, req.body.c_str(), nullptr, ev_cb, nullptr, this, &err)
+                covas_engine_chat(eng.get(), req.body.c_str(), nullptr, ev_cb, nullptr, this, &err)
             );
             bump_metrics();
             if (out_str.empty()) {
                 const std::string err_msg = take_c_string(err);
-                const bool is_ctx_err = err_msg.find("exceeds context size") != std::string::npos ||
-                                        err_msg.find("Context KV cache full") != std::string::npos;
-                res.status = is_ctx_err ? 400 : 500;
-                json err_obj = {{"message", err_msg}};
-                if (is_ctx_err) {
-                    err_obj["type"] = "invalid_request_error";
-                    err_obj["code"] = "context_length_exceeded";
-                }
-                res.set_content(json{{"error", err_obj}}.dump(), "application/json");
+                int status = 500;
+                const json payload = make_error_payload(err_msg, status);
+                res.status = status;
+                res.set_content(payload.dump(), "application/json");
                 return;
             }
             const auto out = json::parse(out_str);
@@ -534,7 +573,7 @@ int AppServer::start() {
 
                 char* err = nullptr;
                 const std::string out_str = take_c_string(
-                    covas_engine_chat(eng, req_body.c_str(), d_cb, e_cb, nullptr, &sctx, &err)
+                    covas_engine_chat(eng.get(), req_body.c_str(), d_cb, e_cb, nullptr, &sctx, &err)
                 );
                 bump_metrics();
                 if (!out_str.empty()) {
@@ -559,7 +598,9 @@ int AppServer::start() {
                         }.dump());
                     }
                 } else {
-                    covas_string_free(err);
+                    const std::string err_msg = take_c_string(err);
+                    int status = 500;
+                    send_sse(make_error_payload(err_msg, status).dump());
                 }
                 const std::string done = "data: [DONE]\n\n";
                 sink.write(done.data(), done.size());
@@ -571,7 +612,7 @@ int AppServer::start() {
 
     svr.Post("/v1/completions", [this](const httplib::Request& req, httplib::Response& res) {
         set_cors(res);
-        covas_engine_t* eng = nullptr;
+        std::shared_ptr<covas_engine_t> eng;
         std::string mid;
         {
             std::lock_guard<std::mutex> lock(engine_mu_);
@@ -583,38 +624,146 @@ int AppServer::start() {
             res.set_content(json{{"error", {{"message", "No model loaded"}}}}.dump(), "application/json");
             return;
         }
-        char* err = nullptr;
-        auto e_cb = [](const char* ev_s, void* ud) {
-            if (ev_s && ud) static_cast<AppServer*>(ud)->push_log_event(ev_s);
-        };
-        const std::string out_str = take_c_string(
-            covas_engine_complete(eng, req.body.c_str(), nullptr, e_cb, nullptr, this, &err)
-        );
-        bump_metrics();
-        if (out_str.empty()) {
-            res.status = 500;
-            res.set_content(json{{"error", {{"message", take_c_string(err)}}}}.dump(), "application/json");
+        bool stream = false;
+        bool include_usage = false;
+        try {
+            const auto j = json::parse(req.body);
+            stream = j.value("stream", false);
+            if (j.contains("stream_options") && j["stream_options"].is_object()) {
+                include_usage = j["stream_options"].value("include_usage", false);
+            }
+        } catch (const std::exception& e) {
+            res.status = 400;
+            res.set_content(json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
             return;
         }
-        const auto out = json::parse(out_str);
-        res.set_content(json{
-            {"id", make_req_id("cmpl")},
-            {"object", "text_completion"},
-            {"created", static_cast<int64_t>(std::time(nullptr))},
-            {"model", mid},
-            {"choices", json::array({
-                {{"text", out.value("text", "")}, {"index", 0}, {"finish_reason", out.value("finish_reason", "stop")}}
-            })},
-            {"usage", out.value("usage", json::object())},
-        }.dump(), "application/json");
+
+        const std::string req_id = make_req_id("cmpl");
+        const int64_t created = static_cast<int64_t>(std::time(nullptr));
+
+        if (!stream) {
+            char* err = nullptr;
+            auto e_cb = [](const char* ev_s, void* ud) {
+                if (ev_s && ud) static_cast<AppServer*>(ud)->push_log_event(ev_s);
+            };
+            const std::string out_str = take_c_string(
+                covas_engine_complete(eng.get(), req.body.c_str(), nullptr, e_cb, nullptr, this, &err)
+            );
+            bump_metrics();
+            if (out_str.empty()) {
+                const std::string err_msg = take_c_string(err);
+                int status = 500;
+                const json payload = make_error_payload(err_msg, status);
+                res.status = status;
+                res.set_content(payload.dump(), "application/json");
+                return;
+            }
+            const auto out = json::parse(out_str);
+            json choice = {
+                {"text", out.value("text", "")},
+                {"index", 0},
+                {"finish_reason", out.value("finish_reason", "stop")},
+            };
+            if (out.contains("logprobs") && !out["logprobs"].is_null()) {
+                choice["logprobs"] = out["logprobs"];
+            }
+            res.set_content(json{
+                {"id", req_id},
+                {"object", "text_completion"},
+                {"created", created},
+                {"model", mid},
+                {"choices", json::array({choice})},
+                {"usage", out.value("usage", json::object())},
+            }.dump(), "application/json");
+            return;
+        }
+
+        const std::string req_body = req.body;
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [this, eng, mid, req_id, created, include_usage, req_body](size_t, httplib::DataSink& sink) {
+                auto send_sse = [&](const std::string& payload) {
+                    const std::string frame = "data: " + payload + "\n\n";
+                    sink.write(frame.data(), frame.size());
+                };
+                struct TextStreamCtx {
+                    AppServer* self;
+                    std::function<void(const std::string&)> send;
+                    std::string req_id;
+                    int64_t created;
+                    std::string mid;
+                } sctx{this, send_sse, req_id, created, mid};
+
+                auto d_cb = [](const char* dj, void* ud) {
+                    auto* c = static_cast<TextStreamCtx*>(ud);
+                    if (!dj || !c) return;
+                    try {
+                        const auto d = json::parse(dj);
+                        const std::string txt = d.value("text", d.value("content", ""));
+                        if (!txt.empty()) {
+                            c->send(json{
+                                {"id", c->req_id},
+                                {"object", "text_completion"},
+                                {"created", c->created},
+                                {"model", c->mid},
+                                {"choices", json::array({
+                                    {{"text", txt}, {"index", 0}, {"finish_reason", nullptr}}
+                                })},
+                            }.dump());
+                        }
+                    } catch (...) {}
+                };
+                auto e_cb = [](const char* ev_s, void* ud) {
+                    auto* c = static_cast<TextStreamCtx*>(ud);
+                    if (ev_s && c) c->self->push_log_event(ev_s);
+                };
+
+                char* err = nullptr;
+                const std::string out_str = take_c_string(
+                    covas_engine_complete(eng.get(), req_body.c_str(), d_cb, e_cb, nullptr, &sctx, &err)
+                );
+                bump_metrics();
+                if (!out_str.empty()) {
+                    const auto out = json::parse(out_str);
+                    send_sse(json{
+                        {"id", req_id},
+                        {"object", "text_completion"},
+                        {"created", created},
+                        {"model", mid},
+                        {"choices", json::array({
+                            {{"text", ""}, {"index", 0}, {"finish_reason", out.value("finish_reason", "stop")}}
+                        })},
+                    }.dump());
+                    if (include_usage) {
+                        send_sse(json{
+                            {"id", req_id},
+                            {"object", "text_completion"},
+                            {"created", created},
+                            {"model", mid},
+                            {"choices", json::array()},
+                            {"usage", out.value("usage", json::object())},
+                        }.dump());
+                    }
+                } else {
+                    const std::string err_msg = take_c_string(err);
+                    int status = 500;
+                    send_sse(make_error_payload(err_msg, status).dump());
+                }
+                const std::string done = "data: [DONE]\n\n";
+                sink.write(done.data(), done.size());
+                sink.done();
+                return false;
+            }
+        );
     });
 
     svr.Post("/v1/tokenize", [this](const httplib::Request& req, httplib::Response& res) {
         set_cors(res);
-        std::lock_guard<std::mutex> lock(engine_mu_);
-        if (!engine_) { res.status = 503; return; }
+        std::shared_ptr<covas_engine_t> eng;
+        { std::lock_guard<std::mutex> lock(engine_mu_); eng = engine_; }
+        if (!eng) { res.status = 503; return; }
         char* err = nullptr;
-        const std::string out = take_c_string(covas_engine_tokenize_json(engine_, req.body.c_str(), &err));
+        const std::string out = take_c_string(covas_engine_tokenize_json(eng.get(), req.body.c_str(), &err));
         if (out.empty()) {
             res.status = 400;
             res.set_content(json{{"error", take_c_string(err)}}.dump(), "application/json");
@@ -625,10 +774,11 @@ int AppServer::start() {
 
     svr.Post("/v1/detokenize", [this](const httplib::Request& req, httplib::Response& res) {
         set_cors(res);
-        std::lock_guard<std::mutex> lock(engine_mu_);
-        if (!engine_) { res.status = 503; return; }
+        std::shared_ptr<covas_engine_t> eng;
+        { std::lock_guard<std::mutex> lock(engine_mu_); eng = engine_; }
+        if (!eng) { res.status = 503; return; }
         char* err = nullptr;
-        const std::string out = take_c_string(covas_engine_detokenize_json(engine_, req.body.c_str(), &err));
+        const std::string out = take_c_string(covas_engine_detokenize_json(eng.get(), req.body.c_str(), &err));
         if (out.empty()) {
             res.status = 400;
             res.set_content(json{{"error", take_c_string(err)}}.dump(), "application/json");
@@ -639,15 +789,17 @@ int AppServer::start() {
 
     svr.Get("/v1/kv/status", [this](const httplib::Request&, httplib::Response& res) {
         set_cors(res);
-        std::lock_guard<std::mutex> lock(engine_mu_);
-        if (!engine_) { res.status = 503; return; }
-        res.set_content(take_c_string(covas_engine_kv_status_json(engine_)), "application/json");
+        std::shared_ptr<covas_engine_t> eng;
+        { std::lock_guard<std::mutex> lock(engine_mu_); eng = engine_; }
+        if (!eng) { res.status = 503; return; }
+        res.set_content(take_c_string(covas_engine_kv_status_json(eng.get())), "application/json");
     });
 
     svr.Post("/v1/kv/clear", [this](const httplib::Request& req, httplib::Response& res) {
         set_cors(res);
-        std::lock_guard<std::mutex> lock(engine_mu_);
-        if (!engine_) { res.status = 503; return; }
+        std::shared_ptr<covas_engine_t> eng;
+        { std::lock_guard<std::mutex> lock(engine_mu_); eng = engine_; }
+        if (!eng) { res.status = 503; return; }
         int32_t seq_id = -1;
         std::string th;
         if (!req.body.empty()) {
@@ -657,17 +809,18 @@ int AppServer::start() {
                 if (j.contains("task_hash") && j["task_hash"].is_string()) th = j["task_hash"].get<std::string>();
             } catch (...) {}
         }
-        covas_engine_kv_clear(engine_, seq_id, th.empty() ? nullptr : th.c_str());
+        covas_engine_kv_clear(eng.get(), seq_id, th.empty() ? nullptr : th.c_str());
         bump_metrics();
-        res.set_content(take_c_string(covas_engine_kv_status_json(engine_)), "application/json");
+        res.set_content(take_c_string(covas_engine_kv_status_json(eng.get())), "application/json");
     });
 
     svr.Post("/v1/kv/prune", [this](const httplib::Request& req, httplib::Response& res) {
         set_cors(res);
-        std::lock_guard<std::mutex> lock(engine_mu_);
-        if (!engine_) { res.status = 503; return; }
+        std::shared_ptr<covas_engine_t> eng;
+        { std::lock_guard<std::mutex> lock(engine_mu_); eng = engine_; }
+        if (!eng) { res.status = 503; return; }
         const std::string out = take_c_string(
-            covas_engine_kv_prune_json(engine_, req.body.empty() ? "{}" : req.body.c_str())
+            covas_engine_kv_prune_json(eng.get(), req.body.empty() ? "{}" : req.body.c_str())
         );
         bump_metrics();
         res.set_content(out, "application/json");
@@ -675,18 +828,20 @@ int AppServer::start() {
 
     svr.Get("/v1/metrics", [this](const httplib::Request&, httplib::Response& res) {
         set_cors(res);
-        std::lock_guard<std::mutex> lock(engine_mu_);
-        if (!engine_) { res.status = 503; return; }
-        res.set_content(take_c_string(covas_engine_metrics_json(engine_)), "application/json");
+        std::shared_ptr<covas_engine_t> eng;
+        { std::lock_guard<std::mutex> lock(engine_mu_); eng = engine_; }
+        if (!eng) { res.status = 503; return; }
+        res.set_content(take_c_string(covas_engine_metrics_json(eng.get())), "application/json");
     });
 
     svr.Post("/v1/metrics/reset", [this](const httplib::Request&, httplib::Response& res) {
         set_cors(res);
-        std::lock_guard<std::mutex> lock(engine_mu_);
-        if (!engine_) { res.status = 503; return; }
-        covas_engine_metrics_reset(engine_);
+        std::shared_ptr<covas_engine_t> eng;
+        { std::lock_guard<std::mutex> lock(engine_mu_); eng = engine_; }
+        if (!eng) { res.status = 503; return; }
+        covas_engine_metrics_reset(eng.get());
         bump_metrics();
-        res.set_content(take_c_string(covas_engine_metrics_json(engine_)), "application/json");
+        res.set_content(take_c_string(covas_engine_metrics_json(eng.get())), "application/json");
     });
 
     svr.Get("/v1/metrics/stream", [this](const httplib::Request&, httplib::Response& res) {
@@ -698,12 +853,14 @@ int AppServer::start() {
             [this](size_t, httplib::DataSink& sink) {
                 uint64_t last_ver = 0;
                 auto send_snapshot = [&]() -> bool {
-                    std::string snap;
+                    std::shared_ptr<covas_engine_t> eng;
                     {
                         std::lock_guard<std::mutex> lock(engine_mu_);
-                        if (engine_) {
-                            snap = take_c_string(covas_engine_metrics_json(engine_));
-                        }
+                        eng = engine_;
+                    }
+                    std::string snap;
+                    if (eng) {
+                        snap = take_c_string(covas_engine_metrics_json(eng.get()));
                     }
                     if (!snap.empty()) {
                         const std::string frame =

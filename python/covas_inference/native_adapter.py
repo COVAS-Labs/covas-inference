@@ -127,6 +127,13 @@ class NativeEngineAdapter:
             "kv_cache_mode": settings.kv_cache_mode,
             "kv_cache_storage": settings.kv_cache_storage,
             "kv_cache_max_bytes": settings.kv_cache_max_bytes,
+            "kv_cache_max_entries": settings.kv_cache_max_entries,
+            "kv_cache_pin_task_root": settings.kv_cache_pin_task_root,
+            "kv_cache_target_ratio": settings.kv_cache_target_ratio,
+            "kv_cache_recency_weight": settings.kv_cache_recency_weight,
+            "kv_cache_frequency_weight": settings.kv_cache_frequency_weight,
+            "kv_cache_recency_half_life_seconds": settings.kv_cache_recency_half_life_seconds,
+            "kv_cache_recency_half_life_requests": settings.kv_cache_recency_half_life_requests,
             "kv_cache_target_ctx_multiplier": settings.kv_cache_target_ctx_multiplier,
             "kv_cache_max_tokens_per_chunk": settings.kv_cache_max_tokens_per_chunk,
             "chat_template": settings.chat_template,
@@ -170,6 +177,8 @@ class NativeEngineAdapter:
             payload["logit_bias"] = {str(k): v for k, v in req.logit_bias.items()}
         if req.grammar:
             payload["grammar"] = req.grammar
+        if req.logprobs or (req.top_logprobs and req.top_logprobs > 0):
+            payload["logprobs"] = max(1, int(req.top_logprobs or 1))
         if req.messages is not None:
             payload["messages"] = list(req.messages)
             if req.tools:
@@ -183,8 +192,12 @@ class NativeEngineAdapter:
                 payload["reasoning_format"] = req.reasoning_format
             if req.reasoning_effort is not None:
                 payload["reasoning_effort"] = req.reasoning_effort
+            if req.reasoning_budget_tokens is not None:
+                payload["reasoning_budget"] = int(req.reasoning_budget_tokens)
             if req.custom_template:
                 payload["chat_template"] = req.custom_template
+            if req.chat_template_kwargs:
+                payload["chat_template_kwargs"] = dict(req.chat_template_kwargs)
         else:
             payload["prompt"] = req.prompt or ""
         return payload
@@ -215,12 +228,45 @@ class NativeEngineAdapter:
             reasoning = None
             tool_calls = None
 
+        lp_list = []
+        raw_lp = data.get("logprobs")
+        if isinstance(raw_lp, dict):
+            from covas_inference.engine import TokenLogprobInfo
+
+            lp_toks = raw_lp.get("tokens") or []
+            lp_vals = raw_lp.get("token_logprobs") or []
+            lp_tops = raw_lp.get("top_logprobs") or []
+            for idx, tok_txt in enumerate(lp_toks):
+                s_txt = str(tok_txt)
+                raw_top = (
+                    lp_tops[idx]
+                    if idx < len(lp_tops) and isinstance(lp_tops[idx], dict)
+                    else {}
+                )
+                lp_list.append(
+                    TokenLogprobInfo(
+                        token=0,
+                        text=s_txt,
+                        raw_bytes=s_txt.encode("utf-8", errors="replace"),
+                        logprob=float(lp_vals[idx]) if idx < len(lp_vals) else 0.0,
+                        top_logprobs=[
+                            {
+                                "token": str(k),
+                                "logprob": float(v),
+                                "bytes": list(str(k).encode("utf-8", errors="replace")),
+                            }
+                            for k, v in raw_top.items()
+                        ],
+                    )
+                )
+
         return GenerationResult(
             text=text,
             finish_reason=str(data.get("finish_reason", "stop")),
             prompt_tokens=int(usage.get("prompt_tokens", 0)),
             cached_tokens=cached,
             completion_tokens=int(usage.get("completion_tokens", 0)),
+            logprobs=lp_list,
             reasoning_content=reasoning,
             tool_calls=tool_calls,
         )
@@ -370,6 +416,13 @@ class NativeEngineAdapter:
     ) -> dict[str, Any]:
         data = json.loads(await asyncio.to_thread(self._native.metrics_json))
         data["version"] = self.metrics.version
+        rec_list = list(data.get("recent") or [])
+        if task_hash:
+            rec_list = [r for r in rec_list if r.get("task_hash") == task_hash]
+        if recent > 0:
+            data["recent"] = rec_list[-recent:]
+        elif recent == 0:
+            data["recent"] = rec_list
         return data
 
     async def reset_metrics(self) -> dict[str, Any]:

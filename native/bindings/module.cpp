@@ -68,27 +68,30 @@ NB_MODULE(_native, m) {
                int32_t main_gpu,
                int32_t split_mode,
                bool vocab_only,
-               bool check_tensors) {
-                new (self) ModelConfig{
-                    std::move(model_path),
-                    n_gpu_layers,
-                    main_gpu,
-                    split_mode,
-                    vocab_only,
-                    check_tensors,
-                };
+               bool check_tensors,
+               std::string device) {
+                new (self) ModelConfig{};
+                self->model_path = std::move(model_path);
+                self->n_gpu_layers = n_gpu_layers;
+                self->main_gpu = main_gpu;
+                self->split_mode = split_mode;
+                self->device = std::move(device);
+                self->vocab_only = vocab_only;
+                self->check_tensors = check_tensors;
             },
             nb::arg("model_path") = "",
             nb::arg("n_gpu_layers") = -1,
             nb::arg("main_gpu") = 0,
             nb::arg("split_mode") = 1,
             nb::arg("vocab_only") = false,
-            nb::arg("check_tensors") = false
+            nb::arg("check_tensors") = false,
+            nb::arg("device") = ""
         )
         .def_rw("model_path", &ModelConfig::model_path)
         .def_rw("n_gpu_layers", &ModelConfig::n_gpu_layers)
         .def_rw("main_gpu", &ModelConfig::main_gpu)
         .def_rw("split_mode", &ModelConfig::split_mode)
+        .def_rw("device", &ModelConfig::device)
         .def_rw("vocab_only", &ModelConfig::vocab_only)
         .def_rw("check_tensors", &ModelConfig::check_tensors);
 
@@ -132,23 +135,24 @@ NB_MODULE(_native, m) {
                std::string type_k,
                std::string type_v,
                bool embeddings,
-               bool no_perf) {
-                new (self) ContextConfig{
-                    n_ctx,
-                    n_batch,
-                    n_ubatch,
-                    n_seq_max,
-                    n_threads,
-                    n_threads_batch,
-                    flash_attn,
-                    offload_kqv,
-                    kv_unified,
-                    swa_full,
-                    std::move(type_k),
-                    std::move(type_v),
-                    embeddings,
-                    no_perf,
-                };
+               bool no_perf,
+               uint32_t gpu_yield_ms) {
+                new (self) ContextConfig{};
+                self->n_ctx = n_ctx;
+                self->n_batch = n_batch;
+                self->n_ubatch = n_ubatch;
+                self->gpu_yield_ms = gpu_yield_ms;
+                self->n_seq_max = n_seq_max;
+                self->n_threads = n_threads;
+                self->n_threads_batch = n_threads_batch;
+                self->flash_attn = flash_attn;
+                self->offload_kqv = offload_kqv;
+                self->kv_unified = kv_unified;
+                self->swa_full = swa_full;
+                self->type_k = std::move(type_k);
+                self->type_v = std::move(type_v);
+                self->embeddings = embeddings;
+                self->no_perf = no_perf;
             },
             nb::arg("n_ctx") = 4096,
             nb::arg("n_batch") = 2048,
@@ -163,11 +167,13 @@ NB_MODULE(_native, m) {
             nb::arg("type_k") = "f16",
             nb::arg("type_v") = "f16",
             nb::arg("embeddings") = false,
-            nb::arg("no_perf") = false
+            nb::arg("no_perf") = false,
+            nb::arg("gpu_yield_ms") = 0
         )
         .def_rw("n_ctx", &ContextConfig::n_ctx)
         .def_rw("n_batch", &ContextConfig::n_batch)
         .def_rw("n_ubatch", &ContextConfig::n_ubatch)
+        .def_rw("gpu_yield_ms", &ContextConfig::gpu_yield_ms)
         .def_rw("n_seq_max", &ContextConfig::n_seq_max)
         .def_rw("n_threads", &ContextConfig::n_threads)
         .def_rw("n_threads_batch", &ContextConfig::n_threads_batch)
@@ -865,9 +871,9 @@ NB_MODULE(_native, m) {
             nb::arg("cancel_token") = nullptr
         )
         .def_prop_ro("model_id", &NativeEngine::model_id)
-        .def("model_info_json", &NativeEngine::model_info_json)
-        .def("profile_json", &NativeEngine::profile_json)
-        .def("kv_status_json", &NativeEngine::kv_status_json)
+        .def("model_info_json", &NativeEngine::model_info_json, nb::call_guard<nb::gil_scoped_release>())
+        .def("profile_json", &NativeEngine::profile_json, nb::call_guard<nb::gil_scoped_release>())
+        .def("kv_status_json", &NativeEngine::kv_status_json, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "kv_clear",
             &NativeEngine::kv_clear,
@@ -881,8 +887,8 @@ NB_MODULE(_native, m) {
             nb::arg("prune_json") = "{}",
             nb::call_guard<nb::gil_scoped_release>()
         )
-        .def("metrics_json", &NativeEngine::metrics_json)
-        .def("metrics_reset", &NativeEngine::metrics_reset)
-        .def("tokenize_json", &NativeEngine::tokenize_json, nb::arg("req_json"))
-        .def("detokenize_json", &NativeEngine::detokenize_json, nb::arg("req_json"));
+        .def("metrics_json", &NativeEngine::metrics_json, nb::call_guard<nb::gil_scoped_release>())
+        .def("metrics_reset", &NativeEngine::metrics_reset, nb::call_guard<nb::gil_scoped_release>())
+        .def("tokenize_json", &NativeEngine::tokenize_json, nb::arg("req_json"), nb::call_guard<nb::gil_scoped_release>())
+        .def("detokenize_json", &NativeEngine::detokenize_json, nb::arg("req_json"), nb::call_guard<nb::gil_scoped_release>());
 }

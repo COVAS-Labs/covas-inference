@@ -140,8 +140,154 @@ SamplerConfig parse_sampler_config(const json& req) {
             }
         }
     }
+    if (req.contains("grammar") && req["grammar"].is_string()) {
+        s.grammar = req["grammar"].get<std::string>();
+    }
+    if (req.contains("grammar_root") && req["grammar_root"].is_string() && !req["grammar_root"].get<std::string>().empty()) {
+        s.grammar_root = req["grammar_root"].get<std::string>();
+    }
     return s;
 }
+
+/// Sanitize arbitrary bytes into valid UTF-8 (replacing incomplete/invalid sequences with U+FFFD).
+std::string sanitize_utf8(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    size_t i = 0;
+    const size_t n = in.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        if (c < 0x80) {
+            out.push_back(static_cast<char>(c));
+            ++i;
+        } else if ((c & 0xE0) == 0xC0) {
+            if (i + 1 < n && (static_cast<unsigned char>(in[i + 1]) & 0xC0) == 0x80 && c >= 0xC2) {
+                out.append(in, i, 2);
+                i += 2;
+            } else {
+                out.append("\xEF\xBF\xBD");
+                ++i;
+            }
+        } else if ((c & 0xF0) == 0xE0) {
+            if (i + 2 < n &&
+                (static_cast<unsigned char>(in[i + 1]) & 0xC0) == 0x80 &&
+                (static_cast<unsigned char>(in[i + 2]) & 0xC0) == 0x80) {
+                out.append(in, i, 3);
+                i += 3;
+            } else {
+                out.append("\xEF\xBF\xBD");
+                ++i;
+            }
+        } else if ((c & 0xF8) == 0xF0 && c <= 0xF4) {
+            if (i + 3 < n &&
+                (static_cast<unsigned char>(in[i + 1]) & 0xC0) == 0x80 &&
+                (static_cast<unsigned char>(in[i + 2]) & 0xC0) == 0x80 &&
+                (static_cast<unsigned char>(in[i + 3]) & 0xC0) == 0x80) {
+                out.append(in, i, 4);
+                i += 4;
+            } else {
+                out.append("\xEF\xBF\xBD");
+                ++i;
+            }
+        } else {
+            out.append("\xEF\xBF\xBD");
+            ++i;
+        }
+    }
+    return out;
+}
+
+/// Return the largest prefix length <= `limit` of `s` that does not split a trailing UTF-8 sequence.
+size_t utf8_complete_prefix_len(const std::string& s, size_t limit) {
+    if (limit == 0) return 0;
+    const size_t n = std::min(limit, s.size());
+    size_t back = 0;
+    while (back < 3 && back < n) {
+        const unsigned char c = static_cast<unsigned char>(s[n - 1 - back]);
+        if ((c & 0x80) == 0x00) {
+            return n;
+        }
+        if ((c & 0xC0) == 0xC0) {
+            size_t expected = 1;
+            if ((c & 0xE0) == 0xC0) expected = 2;
+            else if ((c & 0xF0) == 0xE0) expected = 3;
+            else if ((c & 0xF8) == 0xF0) expected = 4;
+            if (back + 1 < expected) {
+                return n - 1 - back;
+            }
+            return n;
+        }
+        ++back;
+    }
+    return n;
+}
+
+/// Holds back potential stop-string prefixes and incomplete UTF-8 byte sequences so
+/// stop strings never leak into streamed/final text and every emitted delta is valid UTF-8.
+class StopAndUtf8Buffer {
+public:
+    explicit StopAndUtf8Buffer(std::vector<std::string> stops) : stops_(std::move(stops)) {
+        for (const auto& s : stops_) {
+            if (s.size() > max_stop_len_) max_stop_len_ = s.size();
+        }
+    }
+
+    bool push(const std::string& piece, std::string& safe_out) {
+        safe_out.clear();
+        pending_ += piece;
+        if (!stops_.empty()) {
+            size_t earliest = std::string::npos;
+            for (const auto& s : stops_) {
+                if (s.empty()) continue;
+                const size_t idx = pending_.find(s);
+                if (idx != std::string::npos && idx < earliest) {
+                    earliest = idx;
+                }
+            }
+            if (earliest != std::string::npos) {
+                safe_out = sanitize_utf8(pending_.substr(0, earliest));
+                pending_.clear();
+                return true;
+            }
+        }
+        size_t hold = 0;
+        if (max_stop_len_ > 1 && !pending_.empty()) {
+            const size_t max_check = std::min(pending_.size(), max_stop_len_ - 1);
+            for (size_t k = max_check; k >= 1; --k) {
+                const std::string_view tail(pending_.data() + pending_.size() - k, k);
+                bool is_prefix = false;
+                for (const auto& s : stops_) {
+                    if (s.size() > k && std::string_view(s.data(), k) == tail) {
+                        is_prefix = true;
+                        break;
+                    }
+                }
+                if (is_prefix) {
+                    hold = k;
+                    break;
+                }
+            }
+        }
+        const size_t safe_limit = pending_.size() - hold;
+        const size_t emit_len = utf8_complete_prefix_len(pending_, safe_limit);
+        if (emit_len > 0) {
+            safe_out = sanitize_utf8(pending_.substr(0, emit_len));
+            pending_.erase(0, emit_len);
+        }
+        return false;
+    }
+
+    std::string flush() {
+        std::string out = sanitize_utf8(pending_);
+        pending_.clear();
+        return out;
+    }
+
+private:
+    std::vector<std::string> stops_;
+    size_t max_stop_len_ = 0;
+    std::string pending_;
+};
 
 std::vector<std::string> parse_stops(const json& req) {
     std::vector<std::string> stops;
@@ -273,6 +419,7 @@ NativeEngine::NativeEngine(const EngineConfig& config) : config_(config) {
             config_.kv_cache_prefix_snapshots
         );
     }
+    refresh_kv_snapshot_locked();
 }
 
 std::shared_ptr<NativeEngine> NativeEngine::from_json(const std::string& config_json) {
@@ -300,12 +447,36 @@ std::shared_ptr<NativeEngine> NativeEngine::from_json(const std::string& config_
     if (j.contains("swa_full")) cfg.swa_full = j["swa_full"];
     if (j.contains("type_k")) cfg.type_k = j["type_k"];
     if (j.contains("type_v")) cfg.type_v = j["type_v"];
+    if (j.contains("kv_cache_enabled") && j["kv_cache_enabled"].is_boolean()) {
+        cfg.kv_cache_enabled = j["kv_cache_enabled"].get<bool>();
+    }
     if (j.contains("kv_cache_mode")) cfg.kv_cache_mode = j["kv_cache_mode"];
     if (j.contains("kv_cache_storage")) cfg.kv_cache_storage = j["kv_cache_storage"];
     if (j.contains("kv_cache_max_bytes") && !j["kv_cache_max_bytes"].is_null()) {
         cfg.kv_cache_max_bytes = j["kv_cache_max_bytes"].get<uint64_t>();
     } else if (j.contains("kv_cache_max_mb") && !j["kv_cache_max_mb"].is_null()) {
         cfg.kv_cache_max_bytes = static_cast<uint64_t>(j["kv_cache_max_mb"].get<double>() * 1024.0 * 1024.0);
+    }
+    if (j.contains("kv_cache_max_entries") && !j["kv_cache_max_entries"].is_null()) {
+        cfg.pruning.max_entries = j["kv_cache_max_entries"].get<uint64_t>();
+    }
+    if (j.contains("kv_cache_pin_task_root") && j["kv_cache_pin_task_root"].is_boolean()) {
+        cfg.pruning.pin_task_root = j["kv_cache_pin_task_root"].get<bool>();
+    }
+    if (j.contains("kv_cache_target_ratio") && j["kv_cache_target_ratio"].is_number()) {
+        cfg.pruning.target_ratio = j["kv_cache_target_ratio"].get<double>();
+    }
+    if (j.contains("kv_cache_recency_weight") && j["kv_cache_recency_weight"].is_number()) {
+        cfg.pruning.recency_weight = j["kv_cache_recency_weight"].get<double>();
+    }
+    if (j.contains("kv_cache_frequency_weight") && j["kv_cache_frequency_weight"].is_number()) {
+        cfg.pruning.frequency_weight = j["kv_cache_frequency_weight"].get<double>();
+    }
+    if (j.contains("kv_cache_recency_half_life_seconds") && j["kv_cache_recency_half_life_seconds"].is_number()) {
+        cfg.pruning.recency_half_life_seconds = j["kv_cache_recency_half_life_seconds"].get<double>();
+    }
+    if (j.contains("kv_cache_recency_half_life_requests") && j["kv_cache_recency_half_life_requests"].is_number_integer()) {
+        cfg.pruning.recency_half_life_requests = j["kv_cache_recency_half_life_requests"].get<int32_t>();
     }
     if (j.contains("kv_cache_target_ctx_multiplier")) {
         cfg.kv_cache_target_ctx_multiplier = j["kv_cache_target_ctx_multiplier"];
@@ -394,13 +565,16 @@ std::string NativeEngine::chat_json(
 
     const int32_t max_tokens = req.value("max_completion_tokens", req.value("max_tokens", config_.default_max_tokens));
     const int32_t seq_id = req.value("seq_id", 0);
-    const bool use_cache = req.value("use_cache", true);
+    const bool use_cache = config_.kv_cache_enabled && req.value("use_cache", true);
 
     auto compiled = pipeline_->compile_chat(scfg);
     auto pre = kv_->prefill(compiled, seq_id, use_cache, cancel_flag, on_event);
 
     SamplerConfig samp_cfg = parse_sampler_config(req);
-    const int32_t r_budget = resolve_reasoning_budget(effort, scfg.enable_thinking);
+    int32_t r_budget = resolve_reasoning_budget(effort, scfg.enable_thinking);
+    if (req.contains("reasoning_budget") && req["reasoning_budget"].is_number_integer()) {
+        r_budget = req["reasoning_budget"].get<int32_t>();
+    }
     if (r_budget >= 0 && compiled.chat_session && compiled.chat_session->supports_thinking()) {
         samp_cfg.reasoning_budget_tokens = r_budget;
         samp_cfg.reasoning_budget_start_tag = compiled.chat_session->thinking_start_tag();
@@ -421,7 +595,36 @@ std::string NativeEngine::chat_json(
     double ttfb_ms = 0.0;
     const auto t_gen0 = steady_clock_t::now();
     std::string raw_accum;
-    std::vector<int32_t> generated_tokens;
+    std::vector<int32_t> decoded_tokens;
+    StopAndUtf8Buffer stop_buf(stops);
+
+    auto emit_chat_piece = [&](const std::string& safe_txt, int32_t tok_id) {
+        if (safe_txt.empty()) return;
+        raw_accum += safe_txt;
+        if (compiled.chat_session) {
+            const auto deltas = compiled.chat_session->feed_token(safe_txt, tok_id);
+            if (on_delta) {
+                for (const auto& d : deltas) {
+                    json dj = json::object();
+                    if (!d.content_delta.empty()) dj["content"] = d.content_delta;
+                    if (!d.reasoning_content_delta.empty()) dj["reasoning_content"] = d.reasoning_content_delta;
+                    if (d.tool_call_index >= 0) {
+                        dj["tool_call"] = {
+                            {"index", d.tool_call_index},
+                            {"id", d.tool_call_delta.id},
+                            {"name", d.tool_call_delta.name},
+                            {"arguments", d.tool_call_delta.arguments},
+                        };
+                    }
+                    if (!dj.empty()) {
+                        on_delta(dj.dump());
+                    }
+                }
+            }
+        } else if (on_delta) {
+            on_delta(json{{"content", safe_txt}}.dump());
+        }
+    };
 
     if (!pre.aborted) {
         for (int32_t step = 0; step < max_tokens; ++step) {
@@ -446,9 +649,7 @@ std::string NativeEngine::chat_json(
             }
             const bool special = compiled.chat_session && compiled.chat_session->is_preserved_token(tok);
             const std::string piece = model_->token_to_piece(tok, 0, special);
-            raw_accum += piece;
             ++n_gen;
-            generated_tokens.push_back(tok);
             if (on_event && (n_gen == 1 || n_gen % 4 == 0)) {
                 const double g_ms = elapsed_ms(t_gen0);
                 on_event(json{
@@ -460,38 +661,9 @@ std::string NativeEngine::chat_json(
                 }.dump());
             }
 
-            bool hit_stop = false;
-            for (const auto& s : stops) {
-                if (!s.empty() && raw_accum.size() >= s.size() &&
-                    raw_accum.compare(raw_accum.size() - s.size(), s.size(), s) == 0) {
-                    hit_stop = true;
-                    break;
-                }
-            }
-
-            if (compiled.chat_session) {
-                const auto deltas = compiled.chat_session->feed_token(piece, tok);
-                if (on_delta) {
-                    for (const auto& d : deltas) {
-                        json dj = json::object();
-                        if (!d.content_delta.empty()) dj["content"] = d.content_delta;
-                        if (!d.reasoning_content_delta.empty()) dj["reasoning_content"] = d.reasoning_content_delta;
-                        if (d.tool_call_index >= 0) {
-                            dj["tool_call"] = {
-                                {"index", d.tool_call_index},
-                                {"id", d.tool_call_delta.id},
-                                {"name", d.tool_call_delta.name},
-                                {"arguments", d.tool_call_delta.arguments},
-                            };
-                        }
-                        if (!dj.empty()) {
-                            on_delta(dj.dump());
-                        }
-                    }
-                }
-            } else if (on_delta && !piece.empty()) {
-                on_delta(json{{"content", piece}}.dump());
-            }
+            std::string safe_txt;
+            const bool hit_stop = stop_buf.push(piece, safe_txt);
+            emit_chat_piece(safe_txt, tok);
 
             if (hit_stop) {
                 finish_reason = "stop";
@@ -501,9 +673,12 @@ std::string NativeEngine::chat_json(
                 if (ctx_->decode_tokens({tok}, pos, seq_id, true) != 0) {
                     break;
                 }
+                decoded_tokens.push_back(tok);
                 ++pos;
             }
         }
+        const std::string tail_txt = stop_buf.flush();
+        emit_chat_piece(tail_txt, -1);
     }
 
     if (compiled.chat_session) {
@@ -539,10 +714,11 @@ std::string NativeEngine::chat_json(
             {"finish_reason", finish_reason},
         }.dump());
     }
-    if (!generated_tokens.empty()) {
-        kv_->commit_tokens(seq_id, generated_tokens);
+    if (use_cache && !decoded_tokens.empty()) {
+        kv_->commit_tokens(seq_id, decoded_tokens);
     }
-    const auto fin = kv_->finalize_request(pre, on_event);
+    const auto fin = use_cache ? kv_->finalize_request(pre, on_event) : FinalizeResult{};
+    refresh_kv_snapshot_locked();
 
     ParsedChatMessage final_msg;
     if (compiled.chat_session) {
@@ -627,7 +803,10 @@ std::string NativeEngine::complete_json(
     const std::string prompt_text = req.value("prompt", "");
     const int32_t max_tokens = req.value("max_tokens", config_.default_max_tokens);
     const int32_t seq_id = req.value("seq_id", 0);
-    const bool use_cache = req.value("use_cache", true);
+    const bool use_cache = config_.kv_cache_enabled && req.value("use_cache", true);
+    const int32_t logprobs_k = (req.contains("logprobs") && req["logprobs"].is_number_integer())
+        ? std::max(0, req["logprobs"].get<int32_t>())
+        : 0;
 
     auto compiled = pipeline_->compile_text(prompt_text, true);
     auto pre = kv_->prefill(compiled, seq_id, use_cache, cancel_flag, on_event);
@@ -637,7 +816,14 @@ std::string NativeEngine::complete_json(
 
     std::string finish_reason = pre.aborted ? "cancelled" : "length";
     std::string out_text;
-    std::vector<int32_t> generated_tokens;
+    std::vector<int32_t> decoded_tokens;
+    StopAndUtf8Buffer stop_buf(stops);
+    json lp_tokens = json::array();
+    json lp_token_logprobs = json::array();
+    json lp_top_logprobs = json::array();
+    json lp_text_offset = json::array();
+    int32_t text_offset = static_cast<int32_t>(prompt_text.size());
+
     int32_t pos = pre.prompt_tokens;
     int32_t n_gen = 0;
     double ttfb_ms = 0.0;
@@ -656,18 +842,43 @@ std::string NativeEngine::complete_json(
                 break;
             }
             const std::string piece = model_->token_to_piece(tok, 0, false);
-            out_text += piece;
-            ++n_gen;
-            generated_tokens.push_back(tok);
-            if (on_delta && !piece.empty()) {
-                on_delta(json{{"text", piece}}.dump());
+            if (logprobs_k > 0) {
+                const auto top = ctx_->get_top_logprobs(-1, logprobs_k);
+                float chosen_lp = 0.0f;
+                bool found_chosen = false;
+                json top_map = json::object();
+                for (const auto& tlp : top) {
+                    const std::string tp = sanitize_utf8(model_->token_to_piece(tlp.token, 0, false));
+                    top_map[tp] = tlp.logprob;
+                    if (tlp.token == tok) {
+                        chosen_lp = tlp.logprob;
+                        found_chosen = true;
+                    }
+                }
+                if (!found_chosen) {
+                    const auto logits = ctx_->get_logits(-1);
+                    if (tok >= 0 && static_cast<size_t>(tok) < logits.size()) {
+                        const float max_l = *std::max_element(logits.begin(), logits.end());
+                        double sum_exp = 0.0;
+                        for (float l : logits) sum_exp += std::exp(static_cast<double>(l - max_l));
+                        chosen_lp = static_cast<float>(static_cast<double>(logits[tok] - max_l) - std::log(sum_exp));
+                    }
+                }
+                const std::string safe_piece = sanitize_utf8(piece);
+                lp_tokens.push_back(safe_piece);
+                lp_token_logprobs.push_back(chosen_lp);
+                lp_top_logprobs.push_back(std::move(top_map));
+                lp_text_offset.push_back(text_offset);
+                text_offset += static_cast<int32_t>(safe_piece.size());
             }
-            bool hit_stop = false;
-            for (const auto& s : stops) {
-                if (!s.empty() && out_text.size() >= s.size() &&
-                    out_text.compare(out_text.size() - s.size(), s.size(), s) == 0) {
-                    hit_stop = true;
-                    break;
+
+            ++n_gen;
+            std::string safe_txt;
+            const bool hit_stop = stop_buf.push(piece, safe_txt);
+            if (!safe_txt.empty()) {
+                out_text += safe_txt;
+                if (on_delta) {
+                    on_delta(json{{"text", safe_txt}}.dump());
                 }
             }
             if (hit_stop) {
@@ -676,7 +887,15 @@ std::string NativeEngine::complete_json(
             }
             if (step + 1 < max_tokens) {
                 if (ctx_->decode_tokens({tok}, pos, seq_id, true) != 0) break;
+                decoded_tokens.push_back(tok);
                 ++pos;
+            }
+        }
+        const std::string tail_txt = stop_buf.flush();
+        if (!tail_txt.empty()) {
+            out_text += tail_txt;
+            if (on_delta) {
+                on_delta(json{{"text", tail_txt}}.dump());
             }
         }
     }
@@ -692,10 +911,11 @@ std::string NativeEngine::complete_json(
             {"finish_reason", finish_reason},
         }.dump());
     }
-    if (!generated_tokens.empty()) {
-        kv_->commit_tokens(seq_id, generated_tokens);
+    if (use_cache && !decoded_tokens.empty()) {
+        kv_->commit_tokens(seq_id, decoded_tokens);
     }
-    const auto fin = kv_->finalize_request(pre, on_event);
+    const auto fin = use_cache ? kv_->finalize_request(pre, on_event) : FinalizeResult{};
+    refresh_kv_snapshot_locked();
 
     metrics_.record(RequestMetricRecord{
         pre.task_hash, pre.prompt_tokens, pre.cached_tokens, pre.decoded_tokens, n_gen,
@@ -704,7 +924,7 @@ std::string NativeEngine::complete_json(
         fin.stored_bytes, fin.evicted_bytes, fin.evicted_entries, pre.aborted,
     });
 
-    return json{
+    json out_json = {
         {"model", model_id_},
         {"text", out_text},
         {"finish_reason", finish_reason},
@@ -714,7 +934,16 @@ std::string NativeEngine::complete_json(
             {"total_tokens", pre.prompt_tokens + n_gen},
             {"prompt_tokens_details", {{"cached_tokens", pre.cached_tokens}}},
         }},
-    }.dump();
+    };
+    if (logprobs_k > 0) {
+        out_json["logprobs"] = {
+            {"tokens", std::move(lp_tokens)},
+            {"token_logprobs", std::move(lp_token_logprobs)},
+            {"top_logprobs", std::move(lp_top_logprobs)},
+            {"text_offset", std::move(lp_text_offset)},
+        };
+    }
+    return out_json.dump();
 }
 
 std::string NativeEngine::model_info_json() const {
@@ -743,14 +972,25 @@ std::string NativeEngine::profile_json() const {
     return kv_memory_profile_to_json(profile_, filename_);
 }
 
+void NativeEngine::refresh_kv_snapshot_locked() const {
+    const std::string snap = kv_ ? kv_->stats_json() : "{}";
+    std::lock_guard<std::mutex> slock(snapshot_mu_);
+    last_kv_status_json_ = snap;
+}
+
 std::string NativeEngine::kv_status_json() const {
-    std::lock_guard<std::mutex> lock(engine_mu_);
-    return kv_->stats_json();
+    std::unique_lock<std::mutex> lock(engine_mu_, std::try_to_lock);
+    if (lock.owns_lock()) {
+        refresh_kv_snapshot_locked();
+    }
+    std::lock_guard<std::mutex> slock(snapshot_mu_);
+    return last_kv_status_json_;
 }
 
 void NativeEngine::kv_clear(std::optional<int32_t> seq_id, const std::string& task_hash) {
     std::lock_guard<std::mutex> lock(engine_mu_);
     kv_->clear(seq_id, task_hash);
+    refresh_kv_snapshot_locked();
 }
 
 std::string NativeEngine::kv_prune_json(const std::string& prune_json) {
@@ -763,6 +1003,7 @@ std::string NativeEngine::kv_prune_json(const std::string& prune_json) {
     const std::string th = j.value("task_hash", "");
     const bool inc_pin = j.value("include_pinned", false);
     const auto pr = kv_->prune(tb, me, th, inc_pin);
+    refresh_kv_snapshot_locked();
     return json{
         {"evicted_entries", pr.evicted_entries},
         {"evicted_bytes", pr.evicted_bytes},
@@ -775,8 +1016,7 @@ std::string NativeEngine::kv_prune_json(const std::string& prune_json) {
 }
 
 std::string NativeEngine::metrics_json() const {
-    std::lock_guard<std::mutex> lock(engine_mu_);
-    return metrics_.snapshot_json(kv_->stats_json());
+    return metrics_.snapshot_json(kv_status_json());
 }
 
 void NativeEngine::metrics_reset() {

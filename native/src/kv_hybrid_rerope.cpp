@@ -157,11 +157,13 @@ void HybridReRopeKvCacheManager::trim_ghosts() {
 void HybridReRopeKvCacheManager::store_recr_checkpoint(
     const std::string& task_hash,
     const std::string& anchor_hash,
+    const std::string& prefix_hash,
+    std::vector<std::string> chunk_hashes,
     int32_t base_pos_end,
     std::shared_ptr<StateBlob> blob,
     bool pinned
 ) {
-    if (anchor_hash.empty() || !blob || blob->size_bytes() == 0) {
+    if (anchor_hash.empty() || prefix_hash.empty() || !blob || blob->size_bytes() == 0) {
         if (blob) {
             blob->release();
         }
@@ -169,14 +171,16 @@ void HybridReRopeKvCacheManager::store_recr_checkpoint(
     }
     auto& ckpts = recr_ckpts_[task_hash];
     bool was_pinned = false;
-    if (auto it = ckpts.find(anchor_hash); it != ckpts.end()) {
+    if (auto it = ckpts.find(prefix_hash); it != ckpts.end()) {
         was_pinned = it->second.pinned;
         if (it->second.blob) {
             it->second.blob->release();
         }
     }
-    ckpts[anchor_hash] = RecrCheckpoint{
+    ckpts[prefix_hash] = RecrCheckpoint{
         anchor_hash,
+        prefix_hash,
+        std::move(chunk_hashes),
         base_pos_end,
         std::move(blob),
         pinned || was_pinned,
@@ -186,7 +190,7 @@ void HybridReRopeKvCacheManager::store_recr_checkpoint(
         std::string victim_key;
         int64_t best_seq = INT64_MAX;
         for (const auto& [k, c] : ckpts) {
-            if (!c.pinned && k != anchor_hash && c.last_used_seq < best_seq) {
+            if (!c.pinned && k != prefix_hash && c.last_used_seq < best_seq) {
                 best_seq = c.last_used_seq;
                 victim_key = k;
             }
@@ -372,12 +376,30 @@ PrefillResult HybridReRopeKvCacheManager::prefill(
         cursor += sl;
     }
 
-    // Choose best recurrent checkpoint (latest anchor where all edits before it are >= w_replay away,
-    // or exact prefix with zero misses before it)
+    // Compute ordered prefix fingerprints (rolling hash of chunk hashes 0..i) so checkpoints
+    // from different conversation histories ending in the same chunk never collide.
+    std::vector<std::string> cur_chunk_hashes;
+    std::vector<std::string> cur_prefix_hashes;
+    cur_chunk_hashes.reserve(infos.size());
+    cur_prefix_hashes.reserve(infos.size());
+    std::string rolling_prefix;
+    for (const auto& inf : infos) {
+        const std::string ch = inf.seg.content_hash.empty()
+            ? hash_chunk_tokens(inf.seg.role, inf.seg.tokens)
+            : inf.seg.content_hash;
+        cur_chunk_hashes.push_back(ch);
+        rolling_prefix = sha256_hex(rolling_prefix + "|" + ch);
+        cur_prefix_hashes.push_back(rolling_prefix);
+    }
+
+    // Choose best recurrent checkpoint:
+    //  - Exact match: ordered prefix_hash matches AND all chunks 0..i are attention hits.
+    //  - Approximate match: anchor chunk matches AND all history divergence (misses OR different
+    //    preceding chunk hashes vs the checkpoint's recorded history) is >= w_replay tokens away.
     auto& ckpts = recr_ckpts_[task_hash];
     RecrCheckpoint* root_ckpt = nullptr;
-    if (!infos.empty() && !infos[0].seg.content_hash.empty()) {
-        if (auto it = ckpts.find(infos[0].seg.content_hash); it != ckpts.end()) {
+    if (!cur_prefix_hashes.empty()) {
+        if (auto it = ckpts.find(cur_prefix_hashes[0]); it != ckpts.end()) {
             root_ckpt = &it->second;
         }
     }
@@ -392,27 +414,49 @@ PrefillResult HybridReRopeKvCacheManager::prefill(
         if (!inf.hit || inf.e_pos >= n_total) {
             continue;
         }
-        auto ck_it = ckpts.find(inf.seg.content_hash);
-        if (ck_it == ckpts.end()) {
-            continue;
-        }
-        // Check last miss at or before i
+        // Check last attention miss at or before i
         int32_t last_miss_end = -1;
         for (int32_t j = 0; j <= i; ++j) {
             if (infos[j].hit == nullptr) {
                 last_miss_end = infos[j].e_pos;
             }
         }
+        // 1. Try exact ordered prefix match first
         if (last_miss_end < 0) {
-            best_ckpt = &ck_it->second;
-            best_info_idx = i;
-            best_end_pos = inf.e_pos;
-            best_is_exact = true;
-            break;
+            if (auto ck_it = ckpts.find(cur_prefix_hashes[i]); ck_it != ckpts.end()) {
+                best_ckpt = &ck_it->second;
+                best_info_idx = i;
+                best_end_pos = inf.e_pos;
+                best_is_exact = true;
+                break;
+            }
         }
-        const int32_t dist_after_miss = inf.e_pos - last_miss_end;
-        if (dist_after_miss >= w_replay) {
-            best_ckpt = &ck_it->second;
+        // 2. Try approximate split-restore: compare trailing chunk history against checkpoint's
+        //    recorded chunk_hashes so any divergence (even from cached chunks of another branch)
+        //    must be >= w_replay tokens before inf.e_pos.
+        RecrCheckpoint* approx_best = nullptr;
+        int64_t approx_best_seq = -1;
+        for (auto& [_, ck] : ckpts) {
+            if (ck.anchor_hash != inf.seg.content_hash || ck.chunk_hashes.empty()) {
+                continue;
+            }
+            // Walk backwards from index i in cur_chunk_hashes and back of ck.chunk_hashes
+            int32_t ci = i;
+            int32_t ki = static_cast<int32_t>(ck.chunk_hashes.size()) - 1;
+            while (ci >= 0 && ki >= 0 && cur_chunk_hashes[ci] == ck.chunk_hashes[ki]) {
+                --ci;
+                --ki;
+            }
+            const int32_t hist_div_end = (ci >= 0) ? infos[ci].e_pos : (ki >= 0 ? 0 : -1);
+            const int32_t eff_div_end = std::max(last_miss_end, hist_div_end);
+            const int32_t dist_after_div = (eff_div_end < 0) ? inf.e_pos : (inf.e_pos - eff_div_end);
+            if (dist_after_div >= w_replay && ck.last_used_seq > approx_best_seq) {
+                approx_best = &ck;
+                approx_best_seq = ck.last_used_seq;
+            }
+        }
+        if (approx_best != nullptr) {
+            best_ckpt = approx_best;
             best_info_idx = i;
             best_end_pos = inf.e_pos;
             best_is_exact = false;
@@ -422,10 +466,13 @@ PrefillResult HybridReRopeKvCacheManager::prefill(
 
     // Compute last cacheable segment end for recurrent checkpoint capture
     std::string lc_hash;
+    int32_t lc_idx = -1;
     int32_t lc_end = 0;
-    for (const auto& inf : infos) {
+    for (size_t i = 0; i < infos.size(); ++i) {
+        const auto& inf = infos[i];
         if (inf.seg.cacheable && !inf.seg.content_hash.empty()) {
             lc_hash = inf.seg.content_hash;
+            lc_idx = static_cast<int32_t>(i);
             lc_end = inf.e_pos;
         }
     }
@@ -484,8 +531,24 @@ PrefillResult HybridReRopeKvCacheManager::prefill(
         }.dump());
     }
 
-    std::vector<std::tuple<std::string, int32_t, std::shared_ptr<StateBlob>, bool>> new_recr_anchors;
+    struct PendingRecrAnchor {
+        std::string anchor_hash;
+        std::string prefix_hash;
+        std::vector<std::string> chunk_hashes;
+        int32_t end_pos;
+        std::shared_ptr<StateBlob> blob;
+        bool pinned;
+    };
+    std::vector<PendingRecrAnchor> new_recr_anchors;
     std::unordered_map<std::string, bool> seen_new;
+
+    auto push_recr_anchor = [&](int32_t idx, const std::string& a_hash, int32_t end_p, std::shared_ptr<StateBlob> blob, bool pin) {
+        if (idx < 0 || idx >= static_cast<int32_t>(cur_prefix_hashes.size())) return;
+        std::vector<std::string> ch(cur_chunk_hashes.begin(), cur_chunk_hashes.begin() + idx + 1);
+        new_recr_anchors.push_back(PendingRecrAnchor{
+            a_hash, cur_prefix_hashes[idx], std::move(ch), end_p, std::move(blob), pin
+        });
+    };
 
     auto decode_to_end_and_capture = [&](int32_t start_p) -> int32_t {
         if (start_p >= n_total) {
@@ -503,7 +566,7 @@ PrefillResult HybridReRopeKvCacheManager::prefill(
             }
             res.decoded_tokens += lc_end - start_p;
             auto c_blob = ctx_->state_seq_save_blob(seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, storage_);
-            new_recr_anchors.emplace_back(lc_hash, lc_end, std::move(c_blob), false);
+            push_recr_anchor(lc_idx, lc_hash, lc_end, std::move(c_blob), false);
 
             std::vector<int32_t> part2(tokens.begin() + lc_end, tokens.end());
             double d2 = 0.0;
@@ -529,7 +592,7 @@ PrefillResult HybridReRopeKvCacheManager::prefill(
         res.decoded_tokens += n_total - start_p;
         if (!lc_hash.empty() && lc_end == n_total) {
             auto c_blob = ctx_->state_seq_save_blob(seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, storage_);
-            new_recr_anchors.emplace_back(lc_hash, lc_end, std::move(c_blob), false);
+            push_recr_anchor(lc_idx, lc_hash, lc_end, std::move(c_blob), false);
         }
         return 0;
     };
@@ -696,7 +759,7 @@ PrefillResult HybridReRopeKvCacheManager::prefill(
             res.prefill_decode_ms += d0;
             res.decoded_tokens += first_end;
             auto r_blob = ctx_->state_seq_save_blob(seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, storage_);
-            new_recr_anchors.emplace_back(infos[0].seg.content_hash, first_end, std::move(r_blob), true);
+            push_recr_anchor(0, infos[0].seg.content_hash, first_end, std::move(r_blob), true);
             const int32_t rc1 = decode_to_end_and_capture(first_end);
             if (rc1 == 2) {
                 res.aborted = true;
@@ -739,8 +802,10 @@ PrefillResult HybridReRopeKvCacheManager::prefill(
         }
     }
 
-    for (auto& [a_hash, a_end, a_blob, a_pin] : new_recr_anchors) {
-        store_recr_checkpoint(task_hash, a_hash, a_end, std::move(a_blob), a_pin);
+    for (auto& a : new_recr_anchors) {
+        store_recr_checkpoint(
+            task_hash, a.anchor_hash, a.prefix_hash, std::move(a.chunk_hashes), a.end_pos, std::move(a.blob), a.pinned
+        );
     }
 
     res.prefill_total_ms = elapsed_ms(t_start);
@@ -853,6 +918,16 @@ FinalizeResult HybridReRopeKvCacheManager::finalize_request(
                     : 1;
             }
             pr = prune(tgt_b, tgt_e);
+            auto [rem_e, rem_b] = total_usage();
+            if ((pruning_.max_bytes > 0 && rem_b + pending_bytes > pruning_.max_bytes) ||
+                (pruning_.max_entries > 0 && rem_e + pending.size() > pruning_.max_entries)) {
+                const auto pr_pin = prune(tgt_b, tgt_e, "", /*include_pinned=*/true);
+                pr.evicted_entries += pr_pin.evicted_entries;
+                pr.evicted_bytes += pr_pin.evicted_bytes;
+                pr.prune_ms += pr_pin.prune_ms;
+                pr.evicted_hashes.insert(pr.evicted_hashes.end(), pr_pin.evicted_hashes.begin(), pr_pin.evicted_hashes.end());
+                pr.evicted_ids.insert(pr.evicted_ids.end(), pr_pin.evicted_ids.begin(), pr_pin.evicted_ids.end());
+            }
         }
     }
 
@@ -873,20 +948,17 @@ FinalizeResult HybridReRopeKvCacheManager::finalize_request(
             if (git->second.first_inserted_at > 0.0) first_at = git->second.first_inserted_at;
             if (git->second.first_inserted_mono > 0.0) first_mono = git->second.first_inserted_mono;
         }
-        // If it still doesn't fit after eviction, keep its hash/counter/timestamps in ghosts_
-        // so repeated appearances count up until it earns a spot.
-        if (!pa.is_pinned) {
-            if ((pruning_.max_bytes > 0 && after_b + pa.sz > pruning_.max_bytes) ||
-                (pruning_.max_entries > 0 && after_e + 1 > pruning_.max_entries)) {
-                if (pa.blob) pa.blob->release();
-                Entry ghost_e{
-                    pa.hash, pa.name, pa.role, {}, nullptr,
-                    pa.start_pos, restored_reuse, first_at, now_wall, first_mono,
-                    access_seq_, task_ref.request_count, false, 0
-                };
-                record_ghost(result.task_hash, ghost_e);
-                continue;
-            }
+        // Enforce total cache budget for ALL entries (including pinned) so budget is never exceeded.
+        if ((pruning_.max_bytes > 0 && after_b + pa.sz > pruning_.max_bytes) ||
+            (pruning_.max_entries > 0 && after_e + 1 > pruning_.max_entries)) {
+            if (pa.blob) pa.blob->release();
+            Entry ghost_e{
+                pa.hash, pa.name, pa.role, {}, nullptr,
+                pa.start_pos, restored_reuse, first_at, now_wall, first_mono,
+                access_seq_, task_ref.request_count, false, 0
+            };
+            record_ghost(result.task_hash, ghost_e);
+            continue;
         }
         ghosts_.erase(gkey);
         ++insert_order_;
@@ -1027,6 +1099,7 @@ PruneResult HybridReRopeKvCacheManager::prune(
     };
 
     struct Cand {
+        int pinned_rank;
         double score;
         int64_t last_seq;
         std::string th;
@@ -1041,11 +1114,11 @@ PruneResult HybridReRopeKvCacheManager::prune(
             if (e.pinned && !include_pinned) {
                 continue;
             }
-            cands.push_back({score_entry(e), e.last_used_seq, th, mh});
+            cands.push_back({e.pinned ? 1 : 0, score_entry(e), e.last_used_seq, th, mh});
         }
     }
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-        return std::tie(a.score, a.last_seq) < std::tie(b.score, b.last_seq);
+        return std::tie(a.pinned_rank, a.score, a.last_seq) < std::tie(b.pinned_rank, b.score, b.last_seq);
     });
     for (const auto& c : cands) {
         if ((lim_b == 0 || cur_b <= lim_b) && (lim_e == 0 || cur_e <= lim_e)) {

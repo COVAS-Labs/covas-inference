@@ -1413,7 +1413,12 @@ async function startServer() {
     default_enable_thinking: effort !== 'none',
     default_reasoning_effort: effort,
   };
-  if (mb !== null) cfg.kv_cache_max_mb = mb;
+  if (mb === 0) {
+    cfg.kv_cache_enabled = false;
+  } else {
+    cfg.kv_cache_enabled = true;
+    if (mb !== null) cfg.kv_cache_max_mb = mb;
+  }
 
   const btn = document.getElementById('btnPrimaryAction');
   btn.disabled = true;
@@ -1429,7 +1434,12 @@ async function startServer() {
   } catch (e) {
     errEl.textContent = e.message;
     errEl.classList.remove('hidden');
-    updatePrimaryActionButton();
+    try {
+      const st = await (await fetch('/api/status')).json();
+      updateRunningUi(st);
+    } catch (_) {
+      updatePrimaryActionButton();
+    }
   }
 }
 
