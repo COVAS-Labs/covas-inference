@@ -953,10 +953,12 @@ PruneResult HybridReRopeKvCacheManager::prune(
     const uint64_t soft_b = lim_b > 0 ? static_cast<uint64_t>(lim_b * pruning_.target_ratio) : 0;
     const uint64_t soft_e = lim_e > 0 ? static_cast<uint64_t>(lim_e * pruning_.target_ratio) : 0;
 
-    // 1. Keep unpinned recurrent checkpoints bounded (at most 35% of max_bytes) so
-    //    checkpoints never starve attention chunk cache across multiple tasks.
-    auto evict_recr_checkpoints = [&](uint64_t byte_goal) {
+    // 1. Keep unpinned recurrent checkpoints bounded (at most 55% of max_bytes) so
+    //    checkpoints never starve attention chunks, while protecting each active task's
+    //    latest checkpoint over older intermediate checkpoints.
+    auto evict_recr_checkpoints = [&](uint64_t byte_goal, bool allow_latest_per_task, bool stop_at_lim_b) {
         struct RCand {
+            int tier; // 0 = redundant older checkpoint, 1 = task's latest checkpoint
             int64_t last_seq;
             std::string th;
             std::string ah;
@@ -965,18 +967,30 @@ PruneResult HybridReRopeKvCacheManager::prune(
         uint64_t recr_total_b = 0;
         for (const auto& [th, ckpts] : recr_ckpts_) {
             if (!task_hash.empty() && th != task_hash) continue;
+            // Find the single most-recent unpinned checkpoint for this task
+            std::string latest_ah;
+            int64_t latest_seq = -1;
+            for (const auto& [ah, c] : ckpts) {
+                if (!c.pinned && c.last_used_seq >= latest_seq) {
+                    latest_seq = c.last_used_seq;
+                    latest_ah = ah;
+                }
+            }
             for (const auto& [ah, c] : ckpts) {
                 const uint64_t sz = c.blob ? c.blob->size_bytes() : 0;
                 recr_total_b += sz;
                 if (c.pinned && !include_pinned) continue;
-                rcands.push_back({c.last_used_seq, th, ah});
+                const bool is_latest = (ah == latest_ah);
+                if (is_latest && !allow_latest_per_task) continue;
+                rcands.push_back({is_latest ? 1 : 0, c.last_used_seq, th, ah});
             }
         }
         std::sort(rcands.begin(), rcands.end(), [](const RCand& a, const RCand& b) {
-            return a.last_seq < b.last_seq;
+            return std::tie(a.tier, a.last_seq) < std::tie(b.tier, b.last_seq);
         });
         for (const auto& rc : rcands) {
             if (recr_total_b <= byte_goal) break;
+            if (stop_at_lim_b && lim_b > 0 && cur_b <= lim_b) break;
             auto tit = recr_ckpts_.find(rc.th);
             if (tit == recr_ckpts_.end()) continue;
             auto cit = tit->second.find(rc.ah);
@@ -993,8 +1007,8 @@ PruneResult HybridReRopeKvCacheManager::prune(
     };
 
     if (pruning_.max_bytes > 0) {
-        const uint64_t max_recr_b = static_cast<uint64_t>(pruning_.max_bytes * 0.35);
-        evict_recr_checkpoints(max_recr_b);
+        const uint64_t max_recr_b = static_cast<uint64_t>(pruning_.max_bytes * 0.55);
+        evict_recr_checkpoints(max_recr_b, /*allow_latest_per_task=*/false, /*stop_at_lim_b=*/false);
     }
 
     // 2. Compute per-task byte share so a single bursty append-only task (e.g. web_search)
@@ -1009,7 +1023,7 @@ PruneResult HybridReRopeKvCacheManager::prune(
     }
     const bool multi_task = tasks_.size() > 1;
     const uint64_t fair_task_b = (multi_task && pruning_.max_bytes > 0)
-        ? static_cast<uint64_t>(pruning_.max_bytes * 0.60)
+        ? (pruning_.max_bytes / std::max<size_t>(2, tasks_.size()))
         : 0;
 
     struct Cand {
@@ -1030,13 +1044,16 @@ PruneResult HybridReRopeKvCacheManager::prune(
                 continue;
             }
             const int64_t t_idle = std::max<int64_t>(0, t.request_count - e.last_used_task_req);
+            // Don't treat a proven reused chunk (e.g. tool definitions alternating on/off)
+            // as "dead" after a single turn of absence; wait until 4+ turns absent.
+            const bool is_dead = (t_idle >= 4) || (t_idle >= 1 && e.reuse_count == 0);
             int tier = 4;
-            if (t_idle >= 1) {
-                tier = 0; // dead in latest turn
+            if (is_dead) {
+                tier = 0; // dead chunk
             } else if (e.reuse_count == 0) {
                 tier = task_over_share ? 1 : 2; // never-reused live chunk (overflowing task first)
             } else {
-                tier = task_over_share ? 3 : 4; // proven reused live chunk (overflowing task first)
+                tier = task_over_share ? 3 : 4; // proven reused chunk (overflowing task first)
             }
             cands.push_back({tier, e.reuse_count, e.last_used_seq, th, mh});
         }
@@ -1077,9 +1094,10 @@ PruneResult HybridReRopeKvCacheManager::prune(
         res.evicted_hashes.push_back(c.mh);
     }
 
-    // 3. Final fallback: if still over byte limit, evict remaining unpinned recurrent checkpoints
+    // 3. Final fallback: if still over byte limit, evict just enough remaining unpinned
+    //    recurrent checkpoints to fit (older checkpoints first, then oldest task's latest).
     if (lim_b > 0 && cur_b > lim_b) {
-        evict_recr_checkpoints(0);
+        evict_recr_checkpoints(0, /*allow_latest_per_task=*/true, /*stop_at_lim_b=*/true);
     }
 
     if (res.evicted_entries > 0) {

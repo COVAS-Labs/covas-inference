@@ -829,7 +829,7 @@ PruneResult ReRopeKvCacheManager::prune(
     }
     const bool multi_task = tasks_.size() > 1;
     const uint64_t fair_task_b = (multi_task && pruning_.max_bytes > 0)
-        ? static_cast<uint64_t>(pruning_.max_bytes * 0.60)
+        ? (pruning_.max_bytes / std::max<size_t>(2, tasks_.size()))
         : 0;
 
     struct Cand {
@@ -850,15 +850,18 @@ PruneResult ReRopeKvCacheManager::prune(
                 continue;
             }
             const int64_t t_idle = std::max<int64_t>(0, t.request_count - e.last_used_task_req);
+            // Don't treat a proven reused chunk (e.g. tool definitions alternating on/off)
+            // as "dead" after a single turn of absence; wait until 4+ turns absent.
+            const bool is_dead = (t_idle >= 4) || (t_idle >= 1 && e.reuse_count == 0);
             int tier = 0;
             if (e.pinned) {
                 tier = 5;
-            } else if (t_idle >= 1) {
-                tier = 0; // dead in latest turn
+            } else if (is_dead) {
+                tier = 0; // dead chunk
             } else if (e.reuse_count == 0) {
                 tier = task_over_share ? 1 : 2; // never-reused live chunk (overflowing task first)
             } else {
-                tier = task_over_share ? 3 : 4; // proven reused live chunk (overflowing task first)
+                tier = task_over_share ? 3 : 4; // proven reused chunk (overflowing task first)
             }
             cands.push_back({tier, retention_score(e, th, now_mono), e.last_used_seq, th, mh});
         }
