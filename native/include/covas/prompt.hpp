@@ -11,6 +11,11 @@
 
 namespace covas {
 
+struct TemplatePatch {
+    std::string find;
+    std::string replace;
+};
+
 struct PromptSegment {
     std::string name;
     std::string role;
@@ -38,7 +43,12 @@ struct CompiledPrompt {
 /// splitting, and canonical SHA-256 content/task hashing.
 class COVAS_API PromptPipeline {
 public:
-    explicit PromptPipeline(std::shared_ptr<Model> model, std::string default_chat_template = "");
+    explicit PromptPipeline(
+        std::shared_ptr<Model> model,
+        std::string default_chat_template = "",
+        std::vector<TemplatePatch> template_patches = {},
+        std::vector<std::string> split_tokens = {}
+    );
 
     CompiledPrompt compile_chat(const ChatSessionConfig& config) const;
     CompiledPrompt compile_text(const std::string& prompt, bool add_special = true) const;
@@ -69,6 +79,8 @@ private:
 
     std::shared_ptr<Model> model_;
     std::string default_chat_template_;
+    std::vector<TemplatePatch> template_patches_;
+    std::vector<std::vector<int32_t>> split_token_seqs_;
     ModelInfo info_;
     std::string bos_text_;
 };

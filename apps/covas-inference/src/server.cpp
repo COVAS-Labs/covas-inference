@@ -165,9 +165,11 @@ static json make_error_payload(const std::string& err_msg, int& http_status_out)
 }
 
 bool AppServer::start_engine(const std::string& config_json, std::string& err_out) {
-    // Validate model_path before unloading any currently running engine.
+    // Validate model_path before unloading any currently running engine, and enrich with
+    // catalog chat_template_patches / split_tokens when matching a known model filename.
+    std::string effective_config_json = config_json;
     try {
-        const auto cfg_j = json::parse(config_json);
+        auto cfg_j = json::parse(config_json);
         const std::string mp = cfg_j.value("model_path", "");
         if (mp.empty()) {
             err_out = "model_path is required";
@@ -178,6 +180,25 @@ bool AppServer::start_engine(const std::string& config_json, std::string& err_ou
             err_out = "Model file not found: " + mp;
             return false;
         }
+        const std::string fname = std::filesystem::path(mp).filename().string();
+        try {
+            const auto cat = json::parse(kEmbeddedModelProfilesJson);
+            if (cat.contains("models") && cat["models"].is_object() && cat["models"].contains(fname)) {
+                const auto& entry = cat["models"][fname];
+                bool modified = false;
+                if (!cfg_j.contains("chat_template_patches") && entry.contains("chat_template_patches")) {
+                    cfg_j["chat_template_patches"] = entry["chat_template_patches"];
+                    modified = true;
+                }
+                if (!cfg_j.contains("split_tokens") && entry.contains("split_tokens")) {
+                    cfg_j["split_tokens"] = entry["split_tokens"];
+                    modified = true;
+                }
+                if (modified) {
+                    effective_config_json = cfg_j.dump();
+                }
+            }
+        } catch (...) {}
     } catch (const std::exception& e) {
         err_out = std::string("Invalid engine config JSON: ") + e.what();
         return false;
@@ -193,7 +214,7 @@ bool AppServer::start_engine(const std::string& config_json, std::string& err_ou
         bump_metrics();
     }
     char* err = nullptr;
-    covas_engine_t* raw = covas_engine_create(config_json.c_str(), &err);
+    covas_engine_t* raw = covas_engine_create(effective_config_json.c_str(), &err);
     if (!raw) {
         err_out = take_c_string(err);
         if (err_out.empty()) {

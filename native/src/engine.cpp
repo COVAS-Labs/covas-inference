@@ -369,7 +369,9 @@ NativeEngine::NativeEngine(const EngineConfig& config) : config_(config) {
     ccfg.type_v = config_.type_v;
     ctx_ = std::make_shared<Context>(model_, ccfg);
 
-    pipeline_ = std::make_unique<PromptPipeline>(model_, config_.chat_template);
+    pipeline_ = std::make_unique<PromptPipeline>(
+        model_, config_.chat_template, config_.chat_template_patches, config_.split_tokens
+    );
 
     const bool supports_rerope =
         ctx_->kv_unified() && ctx_->n_seq_max() >= 2 && ctx_->memory_can_shift() &&
@@ -485,6 +487,23 @@ std::shared_ptr<NativeEngine> NativeEngine::from_json(const std::string& config_
         cfg.kv_cache_max_tokens_per_chunk = j["kv_cache_max_tokens_per_chunk"];
     }
     if (j.contains("chat_template")) cfg.chat_template = j["chat_template"];
+    if (j.contains("chat_template_patches") && j["chat_template_patches"].is_array()) {
+        for (const auto& item : j["chat_template_patches"]) {
+            if (item.is_object() && item.contains("find") && item["find"].is_string()) {
+                cfg.chat_template_patches.push_back(TemplatePatch{
+                    item["find"].get<std::string>(),
+                    item.value("replace", std::string{}),
+                });
+            }
+        }
+    }
+    if (j.contains("split_tokens") && j["split_tokens"].is_array()) {
+        for (const auto& item : j["split_tokens"]) {
+            if (item.is_string() && !item.get<std::string>().empty()) {
+                cfg.split_tokens.push_back(item.get<std::string>());
+            }
+        }
+    }
     if (j.contains("default_max_tokens")) cfg.default_max_tokens = j["default_max_tokens"];
     if (j.contains("default_enable_thinking")) cfg.default_enable_thinking = j["default_enable_thinking"];
     if (j.contains("default_reasoning_effort") && j["default_reasoning_effort"].is_string()) {

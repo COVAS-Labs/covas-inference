@@ -56,6 +56,8 @@ struct EngineConfig {
     CachePruningConfig pruning;
 
     std::string chat_template;
+    std::vector<TemplatePatch> chat_template_patches;
+    std::vector<std::string> split_tokens;
     int32_t default_max_tokens = 512;
     bool default_enable_thinking = true;
     std::string default_reasoning_effort;

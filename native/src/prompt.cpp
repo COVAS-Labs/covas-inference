@@ -241,12 +241,25 @@ bool find_gemma4_tool_spans(
 
 } // namespace
 
-PromptPipeline::PromptPipeline(std::shared_ptr<Model> model, std::string default_chat_template)
+PromptPipeline::PromptPipeline(
+    std::shared_ptr<Model> model,
+    std::string default_chat_template,
+    std::vector<TemplatePatch> template_patches,
+    std::vector<std::string> split_tokens
+)
     : model_(std::move(model)),
       default_chat_template_(std::move(default_chat_template)),
+      template_patches_(std::move(template_patches)),
       info_(model_->info()) {
     if (info_.bos_token >= 0) {
         bos_text_ = model_->token_to_piece(info_.bos_token, 0, true);
+    }
+    for (const auto& tok_str : split_tokens) {
+        if (tok_str.empty()) continue;
+        auto seq = model_->tokenize(tok_str, false, true);
+        if (!seq.empty()) {
+            split_token_seqs_.push_back(std::move(seq));
+        }
     }
 }
 
@@ -262,7 +275,7 @@ bool PromptPipeline::split_tools_segment(
     bool add_special,
     std::vector<PromptSegment>& out
 ) const {
-    if (tools.empty() || seg0_role != "system" || seg0_tokens.empty()) {
+    if (tools.empty() || seg0_tokens.empty()) {
         return false;
     }
 
@@ -284,12 +297,66 @@ bool PromptPipeline::split_tools_segment(
         return false;
     }
 
-    std::vector<std::string> tool_texts;
-    tool_texts.reserve(spans.size());
-    for (size_t k = 0; k + 1 < spans.size(); ++k) {
-        tool_texts.push_back(seg0_text.substr(spans[k].first, spans[k + 1].first - spans[k].first));
-    }
-    const size_t last_s = spans.back().first;
+    auto try_tokenize_split = [&](bool attach_sep_space_to_next,
+                                  std::vector<std::string>& tool_texts_out,
+                                  std::vector<int32_t>& preamble_tokens_out,
+                                  std::vector<std::vector<int32_t>>& tool_token_lists_out,
+                                  std::vector<int32_t>& footer_tokens_out) -> bool {
+        tool_texts_out.clear();
+        tool_texts_out.reserve(spans.size());
+        size_t cur_start = spans[0].first;
+        for (size_t k = 0; k + 1 < spans.size(); ++k) {
+            size_t split_at = spans[k + 1].first;
+            if (attach_sep_space_to_next) {
+                while (split_at > spans[k].second &&
+                       seg0_text[split_at - 1] == ' ') {
+                    --split_at;
+                }
+            }
+            tool_texts_out.push_back(seg0_text.substr(cur_start, split_at - cur_start));
+            cur_start = split_at;
+        }
+        const size_t last_e = spans.back().second;
+        size_t last_end = last_e;
+        if (seg0_text.compare(last_e, 2, "\r\n") == 0) {
+            last_end = last_e + 2;
+        } else if (seg0_text.compare(last_e, 1, "\n") == 0) {
+            last_end = last_e + 1;
+        }
+        tool_texts_out.push_back(seg0_text.substr(cur_start, last_end - cur_start));
+        const std::string footer = seg0_text.substr(last_end);
+
+        const bool preamble_add_special = add_special && should_add_special(preamble_text);
+        preamble_tokens_out = model_->tokenize(preamble_text, preamble_add_special, true);
+        if (preamble_tokens_out.empty()) {
+            return false;
+        }
+
+        tool_token_lists_out.clear();
+        tool_token_lists_out.reserve(tool_texts_out.size());
+        for (const auto& tt : tool_texts_out) {
+            auto toks = model_->tokenize(tt, false, true);
+            if (toks.empty()) {
+                return false;
+            }
+            tool_token_lists_out.push_back(std::move(toks));
+        }
+
+        footer_tokens_out.clear();
+        if (!footer.empty()) {
+            footer_tokens_out = model_->tokenize(footer, false, true);
+        }
+
+        std::vector<int32_t> reconstructed;
+        reconstructed.reserve(seg0_tokens.size());
+        reconstructed.insert(reconstructed.end(), preamble_tokens_out.begin(), preamble_tokens_out.end());
+        for (const auto& tl : tool_token_lists_out) {
+            reconstructed.insert(reconstructed.end(), tl.begin(), tl.end());
+        }
+        reconstructed.insert(reconstructed.end(), footer_tokens_out.begin(), footer_tokens_out.end());
+        return reconstructed == seg0_tokens;
+    };
+
     const size_t last_e = spans.back().second;
     size_t last_end = last_e;
     if (seg0_text.compare(last_e, 2, "\r\n") == 0) {
@@ -297,38 +364,14 @@ bool PromptPipeline::split_tools_segment(
     } else if (seg0_text.compare(last_e, 1, "\n") == 0) {
         last_end = last_e + 1;
     }
-    tool_texts.push_back(seg0_text.substr(last_s, last_end - last_s));
     const std::string footer_text = seg0_text.substr(last_end);
 
-    const bool preamble_add_special = add_special && should_add_special(preamble_text);
-    auto preamble_tokens = model_->tokenize(preamble_text, preamble_add_special, true);
-    if (preamble_tokens.empty()) {
-        return false;
-    }
-
+    std::vector<std::string> tool_texts;
+    std::vector<int32_t> preamble_tokens;
     std::vector<std::vector<int32_t>> tool_token_lists;
-    tool_token_lists.reserve(tool_texts.size());
-    for (const auto& tt : tool_texts) {
-        auto toks = model_->tokenize(tt, false, true);
-        if (toks.empty()) {
-            return false;
-        }
-        tool_token_lists.push_back(std::move(toks));
-    }
-
     std::vector<int32_t> footer_tokens;
-    if (!footer_text.empty()) {
-        footer_tokens = model_->tokenize(footer_text, false, true);
-    }
-
-    std::vector<int32_t> reconstructed;
-    reconstructed.reserve(seg0_tokens.size());
-    reconstructed.insert(reconstructed.end(), preamble_tokens.begin(), preamble_tokens.end());
-    for (const auto& tl : tool_token_lists) {
-        reconstructed.insert(reconstructed.end(), tl.begin(), tl.end());
-    }
-    reconstructed.insert(reconstructed.end(), footer_tokens.begin(), footer_tokens.end());
-    if (reconstructed != seg0_tokens) {
+    if (!try_tokenize_split(false, tool_texts, preamble_tokens, tool_token_lists, footer_tokens) &&
+        !try_tokenize_split(true, tool_texts, preamble_tokens, tool_token_lists, footer_tokens)) {
         return false;
     }
 
@@ -501,27 +544,75 @@ std::vector<PromptSegment> PromptPipeline::segment_chat_session(
         }
     }
 
+    if ((ranges.empty() || ranges.size() == 1) && !body_tokens.empty() && !split_token_seqs_.empty()) {
+        // Generic delimiter-based splitting using catalog-configured turn/control tokens.
+        ranges.clear();
+        std::vector<size_t> cuts;
+        size_t pos = 0;
+        while (pos < body_tokens.size()) {
+            size_t matched_len = 0;
+            for (const auto& seq : split_token_seqs_) {
+                if (seq.size() > matched_len &&
+                    pos + seq.size() <= body_tokens.size() &&
+                    std::equal(seq.begin(), seq.end(), body_tokens.begin() + pos)) {
+                    matched_len = seq.size();
+                }
+            }
+            if (matched_len > 0) {
+                // Keep a leading BOS token attached to the first segment rather than
+                // emitting a 1-token BOS-only segment before the first turn marker.
+                const bool after_leading_bos =
+                    (pos == 1 && info_.bos_token >= 0 && body_tokens[0] == info_.bos_token);
+                if (pos > 0 && !after_leading_bos) {
+                    cuts.push_back(pos);
+                }
+                pos += matched_len;
+            } else {
+                ++pos;
+            }
+        }
+        size_t seg_start = 0;
+        for (size_t cut : cuts) {
+            if (cut > seg_start) {
+                const std::string role = (seg_start == 0) ? config.messages[0].role : "turn";
+                ranges.push_back({role, seg_start, cut});
+                seg_start = cut;
+            }
+        }
+        if (seg_start < body_tokens.size()) {
+            const std::string role = (seg_start == 0) ? config.messages[0].role : "turn";
+            ranges.push_back({role, seg_start, body_tokens.size()});
+        }
+    }
+
     if (ranges.empty() && !body_tokens.empty()) {
         ranges.push_back({config.messages[0].role, 0, body_tokens.size()});
     }
 
     std::vector<PromptSegment> segments;
+    bool tools_split_done = false;
     for (size_t idx = 0; idx < ranges.size(); ++idx) {
         const auto& r = ranges[idx];
         std::vector<int32_t> seg_toks(body_tokens.begin() + r.start, body_tokens.begin() + r.end);
         const std::string seg_text = model_->detokenize(seg_toks, false, true);
 
-        if (idx == 0 && r.role == "system") {
+        if (!tools_split_done && !config.tools.empty() && idx <= 1) {
             std::vector<PromptSegment> split_segs;
-            if (!config.tools.empty() &&
-                split_tools_segment(seg_toks, seg_text, r.role, config.tools, add_special, split_segs)) {
-                for (auto& s : split_segs) {
-                    segments.push_back(std::move(s));
+            if (split_tools_segment(seg_toks, seg_text, r.role, config.tools, idx == 0 && add_special, split_segs)) {
+                tools_split_done = true;
+                for (size_t si = 0; si < split_segs.size(); ++si) {
+                    if (idx > 0 && si == 0) {
+                        split_segs[si].pinned = false;
+                        split_segs[si].name = "tools_header";
+                    }
+                    segments.push_back(std::move(split_segs[si]));
                 }
                 continue;
             }
-            if (config.tools.empty() &&
-                split_gemma4_system_footer(seg_toks, seg_text, add_special, split_segs)) {
+        }
+        if (idx == 0 && r.role == "system" && config.tools.empty()) {
+            std::vector<PromptSegment> split_segs;
+            if (split_gemma4_system_footer(seg_toks, seg_text, add_special, split_segs)) {
                 for (auto& s : split_segs) {
                     segments.push_back(std::move(s));
                 }
@@ -559,6 +650,22 @@ CompiledPrompt PromptPipeline::compile_chat(const ChatSessionConfig& config) con
     ChatSessionConfig cfg = config;
     if (cfg.custom_template.empty()) {
         cfg.custom_template = default_chat_template_;
+    }
+    if (!template_patches_.empty()) {
+        std::string tpl = cfg.custom_template.empty() ? info_.chat_template : cfg.custom_template;
+        bool patched = false;
+        for (const auto& p : template_patches_) {
+            if (p.find.empty()) continue;
+            size_t pos = 0;
+            while ((pos = tpl.find(p.find, pos)) != std::string::npos) {
+                tpl.replace(pos, p.find.size(), p.replace);
+                pos += p.replace.size();
+                patched = true;
+            }
+        }
+        if (patched) {
+            cfg.custom_template = std::move(tpl);
+        }
     }
     auto session = std::make_shared<ChatSession>(model_, cfg);
     const std::string formatted = session->prompt_text();

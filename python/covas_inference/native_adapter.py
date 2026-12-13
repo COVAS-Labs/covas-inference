@@ -143,6 +143,21 @@ class NativeEngineAdapter:
         }
         if settings.model_alias:
             cfg["model_alias"] = settings.model_alias
+        # Auto-apply catalog chat_template_patches and split_tokens for known models
+        try:
+            from pathlib import Path
+
+            catalog_path = Path(__file__).resolve().parent / "data" / "model_profiles.json"
+            if catalog_path.is_file():
+                cat = json.loads(catalog_path.read_text(encoding="utf-8"))
+                entry = (cat.get("models") or {}).get(Path(settings.model_path).name)
+                if isinstance(entry, dict):
+                    if entry.get("chat_template_patches"):
+                        cfg["chat_template_patches"] = entry["chat_template_patches"]
+                    if entry.get("split_tokens"):
+                        cfg["split_tokens"] = entry["split_tokens"]
+        except Exception:
+            pass
         return cls(_native.NativeEngine.from_json(json.dumps(cfg)))
 
     def _emit_native_event(self, ev_json: str) -> None:

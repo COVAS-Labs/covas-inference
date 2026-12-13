@@ -259,6 +259,54 @@
       "filename": "Qwen3.5-4B-UD-Q4_K_XL.gguf",
       "hf_repo": "unsloth/Qwen3.5-4B-GGUF",
       "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-UD-Q4_K_XL.gguf"
+    },
+    "Ministral-3-8B-Instruct-2512-Q4_K_M.gguf": {
+      "architecture": "mistral3",
+      "description": "mistral3 8B Q4_K - Medium",
+      "n_params": 8489553920,
+      "n_params_active": 8489553920,
+      "weights_bytes": 5198386720,
+      "vram_weights_bytes": 4910000000,
+      "ram_weights_bytes": 330000000,
+      "compute_vram_bytes": 320000000,
+      "active_weights_bytes": 5198386720,
+      "flops_per_token": 16979107840,
+      "n_layer": 34,
+      "n_embd": 4096,
+      "n_head": 32,
+      "n_head_kv": 8,
+      "n_ctx_train": 262144,
+      "expert_count": 0,
+      "expert_used_count": 0,
+      "is_hybrid": false,
+      "is_recurrent": false,
+      "n_swa": 0,
+      "swa_full": true,
+      "memory_can_shift": true,
+      "recommended_kv_mode": "rerope",
+      "type_k": "q8_0",
+      "type_v": "q8_0",
+      "attn_bytes_per_token": 74035.2,
+      "state_header_bytes": 896,
+      "recr_checkpoint_bytes": 0,
+      "replay_window": null,
+      "decay_curve": {},
+      "chat_template_patches": [
+        {
+          "find": "{{- raise_exception('After the optional system message, conversation roles must alternate user and assistant roles except for tool calls and results.') }}",
+          "replace": ""
+        }
+      ],
+      "split_tokens": [
+        "[SYSTEM_PROMPT]",
+        "[AVAILABLE_TOOLS]",
+        "[INST]",
+        "[/INST]",
+        "[TOOL_RESULTS]"
+      ],
+      "filename": "Ministral-3-8B-Instruct-2512-Q4_K_M.gguf",
+      "hf_repo": "unsloth/Ministral-3-8B-Instruct-2512-GGUF",
+      "url": "https://huggingface.co/unsloth/Ministral-3-8B-Instruct-2512-GGUF/resolve/main/Ministral-3-8B-Instruct-2512-Q4_K_M.gguf"
     }
   }
 }
