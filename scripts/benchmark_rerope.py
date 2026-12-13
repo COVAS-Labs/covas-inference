@@ -396,10 +396,7 @@ async def _run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             ]
             kv_status = (await client.get("/v1/kv/status")).json()
     else:
-        from covas_inference import _native
-        from covas_inference.api import create_app
-        from covas_inference.engine import InferenceEngine
-        from covas_inference.kv import ReRopeKvCacheManager
+        from covas_inference import InferenceEngine, ServerSettings, create_app
 
         with tempfile.TemporaryDirectory() as tmpdir:
             if use_synthetic:
@@ -413,29 +410,22 @@ async def _run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 n_ctx = args.n_ctx
                 model_id = args.model_alias or model_path.stem
 
-            _native.init_backend()
-            _native.set_log_level(_native.LogLevel.WARN)
-            model = _native.Model.load(
-                _native.ModelConfig(
-                    model_path=str(model_path),
-                    n_gpu_layers=args.n_gpu_layers,
-                )
+            settings = ServerSettings(
+                model_path=str(model_path),
+                model_alias=model_id,
+                n_gpu_layers=args.n_gpu_layers,
+                n_ctx=n_ctx,
+                n_batch=args.n_batch,
+                n_ubatch=args.n_ubatch,
+                n_seq_max=max(args.n_seq_max, 2),
+                kv_unified=True,
+                type_k=args.type_k,
+                type_v=args.type_v,
+                kv_cache_mode="rerope",
+                kv_cache_max_bytes=0,
             )
-            ctx = _native.Context(
-                model,
-                _native.ContextConfig(
-                    n_ctx=n_ctx,
-                    n_batch=args.n_batch,
-                    n_ubatch=args.n_ubatch,
-                    n_seq_max=max(args.n_seq_max, 2),
-                    kv_unified=True,
-                    type_k=args.type_k,
-                    type_v=args.type_v,
-                ),
-            )
-            kv_mgr = ReRopeKvCacheManager(ctx)
-            engine = InferenceEngine(model=model, ctx=ctx, model_id=model_id, kv_manager=kv_mgr)
-            app = create_app(engine=engine)
+            engine = InferenceEngine.from_settings(settings)
+            app = create_app(settings=settings, engine=engine)
             try:
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app),

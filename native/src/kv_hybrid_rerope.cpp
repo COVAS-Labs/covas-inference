@@ -432,7 +432,8 @@ PrefillResult HybridReRopeKvCacheManager::prefill(
                 res.segments.push_back({
                     inf.orig_idx, inf.seg.name, inf.seg.role, inf.seg.content_hash,
                     inf.s_pos, inf.e_pos, sl, "hit", delta, inf.hit->base_pos,
-                    inf.hit->usage.reuse_count, inf.hit->blob ? inf.hit->blob->size_bytes() : 0, seg_r_ms, false
+                    inf.hit->usage.reuse_count, inf.hit->blob ? inf.hit->blob->size_bytes() : 0, seg_r_ms, false,
+                    inf.hit->usage.first_inserted_at, inf.hit->usage.last_used_at
                 });
             } else {
                 const bool is_c = inf.seg.cacheable && !inf.seg.content_hash.empty();

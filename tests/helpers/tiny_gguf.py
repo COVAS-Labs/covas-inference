@@ -70,8 +70,10 @@ def write_tiny_llama_gguf(
     n_ctx: int = 256,
     chat_template: str = "chatml",
     extra_tokens: list[tuple[str, int]] | None = None,
+    *,
+    hybrid: bool = False,
 ) -> Path:
-    """Create a tiny valid 2-layer Llama F32 GGUF file (~200 KB) for real inference tests."""
+    """Create a two-layer Llama or hybrid LFM2 GGUF for real inference tests."""
     n_embd = 64
     n_head = 2
     n_head_kv = 2
@@ -100,21 +102,24 @@ def write_tiny_llama_gguf(
 
     n_vocab = len(tokens)
 
+    arch = "lfm2" if hybrid else "llama"
     kvs = [
-        _kv_string("general.architecture", "llama"),
+        _kv_string("general.architecture", arch),
         _kv_string("general.name", "covas-tiny-test"),
         _kv_uint32("general.file_type", 0),
         _kv_uint32("general.alignment", _ALIGNMENT),
-        _kv_uint32("llama.vocab_size", n_vocab),
-        _kv_uint32("llama.context_length", n_ctx),
-        _kv_uint32("llama.embedding_length", n_embd),
-        _kv_uint32("llama.block_count", n_layer),
-        _kv_uint32("llama.feed_forward_length", n_ff),
-        _kv_uint32("llama.attention.head_count", n_head),
-        _kv_uint32("llama.attention.head_count_kv", n_head_kv),
-        _kv_float32("llama.attention.layer_norm_rms_epsilon", 1e-5),
-        _kv_uint32("llama.rope.dimension_count", n_embd // n_head),
-        _kv_float32("llama.rope.freq_base", 10000.0),
+        _kv_uint32(f"{arch}.vocab_size", n_vocab),
+        _kv_uint32(f"{arch}.context_length", n_ctx),
+        _kv_uint32(f"{arch}.embedding_length", n_embd),
+        _kv_uint32(f"{arch}.block_count", n_layer),
+        _kv_uint32(f"{arch}.feed_forward_length", n_ff),
+        _kv_uint32(f"{arch}.attention.head_count", n_head),
+        _kv_array_i32("lfm2.attention.head_count_kv", [n_head_kv, 0])
+        if hybrid
+        else _kv_uint32("llama.attention.head_count_kv", n_head_kv),
+        _kv_float32(f"{arch}.attention.layer_norm_rms_epsilon", 1e-5),
+        _kv_uint32(f"{arch}.rope.dimension_count", n_embd // n_head),
+        _kv_float32(f"{arch}.rope.freq_base", 10000.0),
         _kv_string("tokenizer.ggml.model", "llama"),
         _kv_array_str("tokenizer.ggml.tokens", tokens),
         _kv_array_f32("tokenizer.ggml.scores", scores),
@@ -128,6 +133,10 @@ def write_tiny_llama_gguf(
         _kv_bool("tokenizer.ggml.add_space_prefix", False),
         _kv_string("tokenizer.chat_template", chat_template),
     ]
+
+    if hybrid:
+        # LFM2 uses a convolution in layers with zero KV heads.
+        kvs.append(_kv_uint32("lfm2.shortconv.l_cache", 3))
 
     tensor_specs: list[tuple[str, tuple[int, ...], bytes]] = []
 
@@ -145,7 +154,9 @@ def write_tiny_llama_gguf(
     add_tensor("token_embd.weight", (n_embd, n_vocab), tok_embd)
 
     # output_norm.weight shape: [n_embd]
-    add_tensor("output_norm.weight", (n_embd,), [1.0] * n_embd)
+    add_tensor(
+        "token_embd_norm.weight" if hybrid else "output_norm.weight", (n_embd,), [1.0] * n_embd
+    )
 
     # output.weight shape: [n_embd, n_vocab]
     # Give printable ASCII byte tokens ('a'..'z', ' ') positive alignment with channel 0
@@ -178,12 +189,36 @@ def write_tiny_llama_gguf(
     for layer in range(n_layer):
         p = f"blk.{layer}"
         add_tensor(f"{p}.attn_norm.weight", (n_embd,), [1.0] * n_embd)
-        add_tensor(f"{p}.attn_q.weight", (n_embd, n_embd), mat_values(n_embd, n_embd, 1.0 + layer))
-        add_tensor(f"{p}.attn_k.weight", (n_embd, n_embd), mat_values(n_embd, n_embd, 2.0 + layer))
-        add_tensor(f"{p}.attn_v.weight", (n_embd, n_embd), mat_values(n_embd, n_embd, 3.0 + layer))
-        add_tensor(
-            f"{p}.attn_output.weight", (n_embd, n_embd), mat_values(n_embd, n_embd, 4.0 + layer)
-        )
+        if hybrid and layer == 1:
+            add_tensor(f"{p}.shortconv.conv.weight", (3, n_embd), mat_values(3, n_embd, 1.0))
+            add_tensor(
+                f"{p}.shortconv.in_proj.weight",
+                (n_embd, 3 * n_embd),
+                mat_values(n_embd, 3 * n_embd, 2.0),
+            )
+            add_tensor(
+                f"{p}.shortconv.out_proj.weight", (n_embd, n_embd), mat_values(n_embd, n_embd, 3.0)
+            )
+        else:
+            if hybrid:
+                for kind in ("q", "k"):
+                    add_tensor(
+                        f"{p}.attn_{kind}_norm.weight",
+                        (n_embd // n_head,),
+                        [1.0] * (n_embd // n_head),
+                    )
+            add_tensor(
+                f"{p}.attn_q.weight", (n_embd, n_embd), mat_values(n_embd, n_embd, 1.0 + layer)
+            )
+            add_tensor(
+                f"{p}.attn_k.weight", (n_embd, n_embd), mat_values(n_embd, n_embd, 2.0 + layer)
+            )
+            add_tensor(
+                f"{p}.attn_v.weight", (n_embd, n_embd), mat_values(n_embd, n_embd, 3.0 + layer)
+            )
+            add_tensor(
+                f"{p}.attn_output.weight", (n_embd, n_embd), mat_values(n_embd, n_embd, 4.0 + layer)
+            )
         add_tensor(f"{p}.ffn_norm.weight", (n_embd,), [1.0] * n_embd)
         add_tensor(f"{p}.ffn_gate.weight", (n_embd, n_ff), mat_values(n_embd, n_ff, 5.0 + layer))
         add_tensor(f"{p}.ffn_down.weight", (n_ff, n_embd), mat_values(n_ff, n_embd, 6.0 + layer))

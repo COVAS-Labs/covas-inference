@@ -194,6 +194,7 @@ PrefillResult PrefixKvCacheManager::prefill(
         }
     };
 
+    const char* source = "kv_prefix";
     int32_t matched = 0;
     if (!use_cache) {
         ctx_->kv_seq_rm(seq_id, -1, -1);
@@ -220,7 +221,10 @@ PrefillResult PrefixKvCacheManager::prefill(
             best_ck = &c;
         }
         if (lcp > 0 && lcp < slot.tokens.size()) {
-            if (ctx_->kv_seq_rm(seq_id, static_cast<int32_t>(lcp), -1)) {
+            // Removing the suffix cannot bring overwritten sliding-window cells back.
+            const bool missing_window = n_swa_ > 0 && !ctx_->swa_full() &&
+                ctx_->kv_seq_bounds(seq_id).pos_min > std::max(0, static_cast<int32_t>(lcp) - n_swa_ + 1);
+            if (!missing_window && ctx_->kv_seq_rm(seq_id, static_cast<int32_t>(lcp), -1)) {
                 slot.tokens.resize(lcp);
                 matched = static_cast<int32_t>(lcp);
                 discard_checkpoints_after(matched);
@@ -234,6 +238,7 @@ PrefillResult PrefixKvCacheManager::prefill(
                     slot.tokens.resize(static_cast<size_t>(best_ck->n_tokens));
                     matched = best_ck->n_tokens;
                     discard_checkpoints_after(matched);
+                    source = "kv_checkpoint";
                     ++checkpoints_restored_;
                 } else {
                     ctx_->kv_seq_rm(seq_id, -1, -1);
@@ -272,6 +277,7 @@ PrefillResult PrefixKvCacheManager::prefill(
                 slot.tokens = best_snap->tokens;
                 matched = static_cast<int32_t>(best_snap->tokens.size());
                 discard_checkpoints_after(0);
+                source = "kv_snapshot";
                 ++snapshots_restored_;
             }
         }
@@ -325,6 +331,20 @@ PrefillResult PrefixKvCacheManager::prefill(
         capture_checkpoint(seq_id);
         capture_snapshot(seq_id, prompt.task_hash, "task_root");
     }
+    // Save the last cacheable boundary before the generation suffix. Recurrent
+    // models cannot rewind the prompt-end state to recompute the final logits.
+    if (use_cache && enable_checkpoints_ && needs_partial_checkpoints_) {
+        int32_t end = 0;
+        int32_t last_cacheable = 0;
+        for (const auto& seg : prompt.segments) {
+            end += static_cast<int32_t>(seg.tokens.size());
+            if (seg.cacheable) last_cacheable = end;
+        }
+        if (last_cacheable > pos && last_cacheable < n_total) {
+            if (!decode_range(last_cacheable, false)) return res;
+            capture_checkpoint(seq_id);
+        }
+    }
     if (!decode_range(n_total, true)) {
         return res;
     }
@@ -332,6 +352,24 @@ PrefillResult PrefixKvCacheManager::prefill(
         capture_checkpoint(seq_id);
     }
 
+    if (matched > 0) {
+        SegmentCacheEvent hit;
+        hit.name = source;
+        hit.status = "hit";
+        hit.n_tokens = hit.end_pos = matched;
+        hit.restore_ms = res.cache_restore_ms;
+        res.segments.push_back(hit);
+        ++res.cache_hits;
+    }
+    SegmentCacheEvent suffix;
+    suffix.index = res.cache_hits;
+    suffix.name = "prompt_suffix";
+    suffix.start_pos = matched;
+    suffix.end_pos = n_total;
+    suffix.n_tokens = n_total - matched;
+    suffix.status = use_cache ? "miss" : "uncacheable";
+    res.segments.push_back(suffix);
+    res.cache_misses = use_cache ? 1 : 0;
     res.cached_tokens = matched;
     res.prefill_total_ms = elapsed_ms(t_start);
     ++requests_prepared_;
@@ -447,7 +485,21 @@ void PrefixKvCacheManager::clear(
     snapshots_.clear();
 }
 
+bool PrefixKvCacheManager::move_snapshot(const std::string& prefix_hash, const std::string& storage, int32_t staging_seq_id) {
+    auto& blob = snapshots_.at(prefix_hash).blob;
+    return blob->move_to(storage, *ctx_, staging_seq_id);
+}
+
 std::string PrefixKvCacheManager::stats_json() const {
+    json active = json::array();
+    json snapshots = json::array();
+    for (const auto& [id, slot] : slots_) {
+        if (!slot.tokens.empty()) active.push_back(id);
+    }
+    for (const auto& [key, snap] : snapshots_) {
+        snapshots.push_back({{"prefix_hash", key}, {"task_hash", snap.task_hash},
+                             {"storage", snap.blob->storage()}, {"reuse_count", snap.usage.reuse_count}});
+    }
     uint64_t snap_b = 0;
     uint64_t ram_b = 0;
     uint64_t vram_b = 0;
@@ -467,6 +519,17 @@ std::string PrefixKvCacheManager::stats_json() const {
         : 0.0;
     return json{
         {"mode", "prefix"},
+        {"active_slots", std::move(active)},
+        {"memory_capabilities", {
+            {"n_swa", n_swa_}, {"swa_full", ctx_->swa_full()},
+            {"has_partial_swa", n_swa_ > 0 && !ctx_->swa_full()},
+            {"needs_partial_checkpoints", needs_partial_checkpoints_},
+        }},
+        {"snapshots", std::move(snapshots)},
+        {"total_entries", snapshots_.size()},
+        {"total_bytes", snap_b},
+        {"max_bytes", pruning_.max_bytes},
+        {"max_entries", pruning_.max_entries},
         {"storage", storage_},
         {"ram_bytes", ram_b},
         {"vram_bytes", vram_b},

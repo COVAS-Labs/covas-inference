@@ -11,6 +11,8 @@
 
 namespace covas {
 
+COVAS_API std::string task_message_hash(const std::string& role, const std::string& content);
+
 struct TemplatePatch {
     std::string find;
     std::string replace;

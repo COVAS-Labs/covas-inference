@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,7 @@ struct RequestMetricRecord {
     uint64_t evicted_bytes = 0;
     int32_t evicted_entries = 0;
     bool aborted = false;
+    int32_t stored_entries = 0;
 };
 
 /// Thread-safe aggregate latency, throughput, and cache-efficiency metrics collector.
@@ -55,6 +57,14 @@ private:
     uint64_t evicted_entries_ = 0;
     std::vector<double> ttfb_samples_ms_;
     std::deque<RequestMetricRecord> recent_;
+    struct TaskTotals {
+        uint64_t requests = 0;
+        uint64_t prompt = 0;
+        uint64_t cached = 0;
+    };
+    std::unordered_map<std::string, TaskTotals> by_task_;
+    uint64_t stored_entries_ = 0;
+    uint64_t task_switches_ = 0;
 };
 
 } // namespace covas

@@ -20,6 +20,8 @@ namespace covas {
 
 using DeltaCallback = std::function<void(const std::string& delta_json)>;
 
+COVAS_API ChatSessionConfig chat_config_from_json(const std::string& request_json);
+
 struct EngineConfig {
     std::string model_path;
     std::string model_alias;

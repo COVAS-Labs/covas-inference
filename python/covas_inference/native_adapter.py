@@ -5,12 +5,11 @@ import json
 import logging
 import threading
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from covas_inference import _native
 from covas_inference.config import ServerSettings
-from covas_inference.engine import GenerationChunk, GenerationRequest, GenerationResult
 
 logger = logging.getLogger(__name__)
 
@@ -49,33 +48,100 @@ class _MetricsPubSub:
             self._subscribers.discard((loop, q))
 
 
-class _KvManagerProxy:
-    def __init__(self, native_engine: _native.NativeEngine) -> None:
-        self._native = native_engine
+@dataclass(slots=True)
+class GenerationRequest:
+    """Normalized internal generation request independent of HTTP schemas."""
 
-    def stats(self) -> dict[str, Any]:
-        return json.loads(self._native.kv_status_json())
+    messages: list[dict[str, Any]] | None = None
+    prompt: str | None = None
+    max_tokens: int = 512
+    temperature: float = 0.7
+    top_k: int = 40
+    top_p: float = 0.95
+    min_p: float = 0.05
+    typical_p: float = 1.0
+    repeat_penalty: float = 1.0
+    frequency_penalty: float = 0.0
+    presence_penalty: float = 0.0
+    penalty_last_n: int = 64
+    seed: int | None = None
+    stop: list[str] = field(default_factory=list)
+    logit_bias: dict[int, float] = field(default_factory=dict)
+    grammar: str = ""
+    grammar_root: str = "root"
+    logprobs: bool = False
+    top_logprobs: int = 0
+    seq_id: int = 0
+    cache_prompt: bool = True
+    custom_template: str = ""
+    reasoning_effort: str | None = None
+    reasoning_budget_tokens: int | None = None
+    enable_thinking: bool | None = None
+    reasoning_format: str | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    parallel_tool_calls: bool = False
+    chat_template_kwargs: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
-class _ModelInfoProxy:
-    description: str
-    n_vocab: int
-    n_ctx_train: int
-    n_layer: int
-    n_params: int
+class TokenLogprobInfo:
+    """Log-probability information for one sampled token."""
+
+    token: int
+    text: str
+    raw_bytes: bytes
+    logprob: float
+    top_logprobs: list[dict[str, Any]] = field(default_factory=list)
+
+    @classmethod
+    def from_native(
+        cls, token_id: int, token: str, logprob: float, top_logprobs: dict[str, float]
+    ) -> TokenLogprobInfo:
+        return cls(
+            token=token_id,
+            text=token,
+            raw_bytes=token.encode(),
+            logprob=logprob,
+            top_logprobs=[
+                {"token": text, "logprob": value, "bytes": list(text.encode())}
+                for text, value in sorted(top_logprobs.items(), key=lambda item: -item[1])
+            ],
+        )
 
 
 @dataclass(slots=True)
-class _CtxProxy:
-    n_ctx: int
-    n_ctx_seq: int
-    n_seq_max: int
+class GenerationChunk:
+    """Single streamed generation delta or terminal summary."""
+
+    text: str
+    token_id: int | None = None
+    finish_reason: str | None = None
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    logprob: TokenLogprobInfo | None = None
+    cache_detail: dict[str, Any] | None = None
+    timings: dict[str, float] | None = None
+    reasoning_content: str = ""
+    tool_calls: list[dict[str, Any]] | None = None
+    final_message: dict[str, Any] | None = None
 
 
-class _ModelProxy:
-    def chat_template_caps(self, _custom_template: str = "") -> _native.ChatTemplateCaps:
-        return _native.ChatTemplateCaps()
+@dataclass(slots=True)
+class GenerationResult:
+    """Complete non-streaming generation output and token accounting."""
+
+    text: str
+    finish_reason: str
+    prompt_tokens: int
+    cached_tokens: int
+    completion_tokens: int
+    logprobs: list[TokenLogprobInfo] = field(default_factory=list)
+    cache_detail: dict[str, Any] | None = None
+    timings: dict[str, float] | None = None
+    reasoning_content: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
 
 
 class NativeEngineAdapter:
@@ -85,64 +151,19 @@ class NativeEngineAdapter:
         self._native = native_engine
         self.model_id = native_engine.model_id
         self.metrics = _MetricsPubSub()
-        self.kv_manager = _KvManagerProxy(native_engine)
-        self._closed = False
-
-        info = json.loads(native_engine.model_info_json())
+        self.model = native_engine.model
+        self.model_info = self.model.info()
         kv = json.loads(native_engine.kv_status_json())
-        self.model_info = _ModelInfoProxy(
-            description=str(info.get("description", "")),
-            n_vocab=int(info.get("n_vocab", 0)),
-            n_ctx_train=int(info.get("n_ctx_train", 0)),
-            n_layer=int(info.get("n_layer", 0)),
-            n_params=int(info.get("n_params", 0)),
-        )
-        self.ctx = _CtxProxy(
-            n_ctx=int(kv.get("n_ctx", info.get("n_ctx", 0))),
-            n_ctx_seq=int(kv.get("n_ctx_seq", info.get("n_ctx", 0))),
-            n_seq_max=int(kv.get("n_seq_max", 2)),
-        )
-        self.model = _ModelProxy()
+        self.context_info = {key: kv[key] for key in ("n_ctx", "n_ctx_seq", "n_seq_max")}
 
     @classmethod
     def from_settings(cls, settings: ServerSettings) -> NativeEngineAdapter:
-        assert settings.model_path is not None
-        cfg: dict[str, Any] = {
-            "model_path": settings.model_path,
-            "n_gpu_layers": settings.n_gpu_layers,
-            "main_gpu": settings.main_gpu,
-            "split_mode": settings.split_mode,
-            "n_ctx": settings.n_ctx,
-            "n_batch": settings.n_batch,
-            "n_ubatch": settings.n_ubatch,
-            "n_seq_max": settings.n_seq_max,
-            "n_threads": settings.n_threads,
-            "n_threads_batch": settings.n_threads_batch,
-            "flash_attn": settings.flash_attn,
-            "offload_kqv": settings.offload_kqv,
-            "kv_unified": settings.kv_unified,
-            "swa_full": settings.swa_full,
-            "type_k": settings.type_k,
-            "type_v": settings.type_v,
-            "kv_cache_mode": settings.kv_cache_mode,
-            "kv_cache_storage": settings.kv_cache_storage,
-            "kv_cache_max_bytes": settings.kv_cache_max_bytes,
-            "kv_cache_max_entries": settings.kv_cache_max_entries,
-            "kv_cache_pin_task_root": settings.kv_cache_pin_task_root,
-            "kv_cache_target_ratio": settings.kv_cache_target_ratio,
-            "kv_cache_recency_weight": settings.kv_cache_recency_weight,
-            "kv_cache_frequency_weight": settings.kv_cache_frequency_weight,
-            "kv_cache_recency_half_life_seconds": settings.kv_cache_recency_half_life_seconds,
-            "kv_cache_recency_half_life_requests": settings.kv_cache_recency_half_life_requests,
-            "kv_cache_target_ctx_multiplier": settings.kv_cache_target_ctx_multiplier,
-            "kv_cache_max_tokens_per_chunk": settings.kv_cache_max_tokens_per_chunk,
-            "chat_template": settings.chat_template,
-            "default_max_tokens": settings.default_max_tokens,
-            "default_enable_thinking": settings.default_enable_thinking,
-            "default_reasoning_format": settings.default_reasoning_format,
-        }
-        if settings.model_alias:
-            cfg["model_alias"] = settings.model_alias
+        if not settings.model_path:
+            raise ValueError("model_path is required")
+        cfg = settings.model_dump(
+            exclude={"host", "port", "cors_origins", "log_level", "llama_log_level"},
+            exclude_none=True,
+        )
         # Auto-apply catalog chat_template_patches and split_tokens for known models
         try:
             from pathlib import Path
@@ -166,9 +187,7 @@ class NativeEngineAdapter:
         except Exception:
             return
         ev_type = ev.get("type", "event")
-        logger.info("[native %s]", ev_type, extra={"covas_event": ev})
-        if ev_type in ("cache_admit", "tg_done"):
-            self.metrics.bump()
+        logger.info("[%s %s]", ev_type.partition("_")[0], ev_type, extra={"covas_event": ev})
 
     @staticmethod
     def _build_request_dict(req: GenerationRequest) -> dict[str, Any]:
@@ -178,6 +197,9 @@ class NativeEngineAdapter:
             "top_k": req.top_k,
             "top_p": req.top_p,
             "min_p": req.min_p,
+            "typical_p": req.typical_p,
+            "penalty_last_n": req.penalty_last_n,
+            "grammar_root": req.grammar_root,
             "repeat_penalty": req.repeat_penalty,
             "frequency_penalty": req.frequency_penalty,
             "presence_penalty": req.presence_penalty,
@@ -246,34 +268,16 @@ class NativeEngineAdapter:
         lp_list = []
         raw_lp = data.get("logprobs")
         if isinstance(raw_lp, dict):
-            from covas_inference.engine import TokenLogprobInfo
-
-            lp_toks = raw_lp.get("tokens") or []
-            lp_vals = raw_lp.get("token_logprobs") or []
-            lp_tops = raw_lp.get("top_logprobs") or []
-            for idx, tok_txt in enumerate(lp_toks):
-                s_txt = str(tok_txt)
-                raw_top = (
-                    lp_tops[idx]
-                    if idx < len(lp_tops) and isinstance(lp_tops[idx], dict)
-                    else {}
+            lp_list = [
+                TokenLogprobInfo.from_native(*row)
+                for row in zip(
+                    raw_lp["token_ids"],
+                    raw_lp["tokens"],
+                    raw_lp["token_logprobs"],
+                    raw_lp["top_logprobs"],
+                    strict=True,
                 )
-                lp_list.append(
-                    TokenLogprobInfo(
-                        token=0,
-                        text=s_txt,
-                        raw_bytes=s_txt.encode("utf-8", errors="replace"),
-                        logprob=float(lp_vals[idx]) if idx < len(lp_vals) else 0.0,
-                        top_logprobs=[
-                            {
-                                "token": str(k),
-                                "logprob": float(v),
-                                "bytes": list(str(k).encode("utf-8", errors="replace")),
-                            }
-                            for k, v in raw_top.items()
-                        ],
-                    )
-                )
+            ]
 
         return GenerationResult(
             text=text,
@@ -282,6 +286,8 @@ class NativeEngineAdapter:
             cached_tokens=cached,
             completion_tokens=int(usage.get("completion_tokens", 0)),
             logprobs=lp_list,
+            cache_detail=data.get("covas_cache"),
+            timings=data.get("timings"),
             reasoning_content=reasoning,
             tool_calls=tool_calls,
         )
@@ -309,7 +315,10 @@ class NativeEngineAdapter:
                         },
                     }
                 ]
+            info = TokenLogprobInfo.from_native(**d["logprob"]) if "logprob" in d else None
             chunk = GenerationChunk(
+                logprob=info,
+                token_id=info.token if info else None,
                 text=str(d.get("content", d.get("text", ""))),
                 reasoning_content=str(d.get("reasoning_content", "")),
                 tool_calls=tc_list,
@@ -338,6 +347,8 @@ class NativeEngineAdapter:
                 cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
                 final_chunk = GenerationChunk(
                     text="",
+                    cache_detail=data.get("covas_cache"),
+                    timings=data.get("timings"),
                     finish_reason=str(data.get("finish_reason", "stop")),
                     prompt_tokens=int(usage.get("prompt_tokens", 0)),
                     cached_tokens=cached,
@@ -422,7 +433,7 @@ class NativeEngineAdapter:
         }
         res = json.loads(await asyncio.to_thread(self._native.kv_prune_json, json.dumps(req)))
         self.metrics.bump()
-        return res
+        return {**await self.kv_status(), "prune_result": res}
 
     async def get_metrics(
         self,
@@ -438,6 +449,10 @@ class NativeEngineAdapter:
             data["recent"] = rec_list[-recent:]
         elif recent == 0:
             data["recent"] = rec_list
+        if task_hash:
+            data["by_task"] = {k: v for k, v in data["by_task"].items() if k == task_hash}
+        data["recent_requests"] = data["recent"]
+        data["model"] = {"model_id": self.model_id, **self.context_info}
         return data
 
     async def reset_metrics(self) -> dict[str, Any]:
@@ -449,6 +464,7 @@ class NativeEngineAdapter:
         return json.loads(await asyncio.to_thread(self._native.profile_json))
 
     def close(self) -> None:
-        if not self._closed:
-            self._closed = True
+        if self._native is not None:
             self._native.kv_clear(None, "")
+            self._native = None
+            self.model = None

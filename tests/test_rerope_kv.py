@@ -11,20 +11,8 @@ from covas_inference.prompt import CompiledPrompt, DefaultPromptPipeline, hash_m
 from tests.helpers.tiny_gguf import write_tiny_llama_gguf
 
 
-class _StepClock:
-    def __init__(self, wall: float = 1_700_000_000.0, mono: float = 100.0) -> None:
-        self.wall = wall
-        self.mono = mono
-
-    def advance(self, seconds: float) -> None:
-        self.wall += seconds
-        self.mono += seconds
-
-    def read_wall(self) -> float:
-        return self.wall
-
-    def read_mono(self) -> float:
-        return self.mono
+def _entries(mgr: ReRopeKvCacheManager, task_hash: str) -> dict[str, dict]:
+    return {b["msg_hash"]: b for b in mgr.stats()["blocks"] if b["task_hash"] == task_hash}
 
 
 def _argmax(values: list[float]) -> int:
@@ -85,15 +73,15 @@ def test_rerope_exact_logit_equivalence(tmp_path: Path, kv_type: str) -> None:
     assert res1.cache_misses == 3
     logits_cold = ctx.get_logits(-1)
     fin1 = mgr.finalize_request(res1)
-    assert fin1.cache_rotate_ms == 0.0
+    assert fin1.stored_entries == 3
 
-    task_stats = mgr.stats()["tasks"][compiled.task_hash]
-    assert task_stats["entry_count"] == 3
-    assert all(e["reuse_count"] == 0 for e in task_stats["entries"])
+    task_stats = _entries(mgr, compiled.task_hash)
+    assert len(task_stats) == 3
+    assert all(e["reuse_count"] == 0 for e in task_stats.values())
     expected_starts = [0]
     for seg in compiled.segments[:2]:
         expected_starts.append(expected_starts[-1] + len(seg.tokens))
-    assert [e["base_pos"] for e in task_stats["entries"]] == expected_starts
+    assert [e["base_pos"] for e in task_stats.values()] == expected_starts
 
     # Warm pass: exact position match -> delta=0, zero Re-RoPE work at retrieval or store
     res2 = mgr.prefill(compiled, seq_id=0)
@@ -114,8 +102,8 @@ def test_rerope_exact_logit_equivalence(tmp_path: Path, kv_type: str) -> None:
     tol = 1e-3 if kv_type == "f16" else 1e-2
     assert max_diff < tol
 
-    task_stats_after = mgr.stats()["tasks"][compiled.task_hash]
-    assert all(e["reuse_count"] == 1 for e in task_stats_after["entries"])
+    task_stats_after = _entries(mgr, compiled.task_hash)
+    assert all(e["reuse_count"] == 1 for e in task_stats_after.values())
 
 
 def test_rerope_interleaved_hit_miss_and_shifted_position(tmp_path: Path) -> None:
@@ -152,12 +140,12 @@ def test_rerope_interleaved_hit_miss_and_shifted_position(tmp_path: Path) -> Non
     assert all(math.isfinite(x) for x in logits)
     mgr.finalize_request(r2)
 
-    entries = {e["msg_hash"]: e for e in mgr.stats()["tasks"][c1.task_hash]["entries"]}
+    entries = _entries(mgr, c1.task_hash)
     assert len(entries) == 4
-    assert entries[hash_message(sys_msg["role"], sys_msg["content"])]["reuse_count"] == 1
-    assert entries[hash_message(msg_b["role"], msg_b["content"])]["reuse_count"] == 1
-    assert entries[hash_message(msg_a["role"], msg_a["content"])]["reuse_count"] == 0
-    assert entries[hash_message(msg_longer["role"], msg_longer["content"])]["reuse_count"] == 0
+    assert entries[c1.segments[0].content_hash]["reuse_count"] == 1
+    assert entries[c1.segments[2].content_hash]["reuse_count"] == 1
+    assert entries[c1.segments[1].content_hash]["reuse_count"] == 0
+    assert entries[c2.segments[1].content_hash]["reuse_count"] == 0
 
 
 def test_rerope_all_hits_without_generation_prompt(tmp_path: Path) -> None:
@@ -214,15 +202,15 @@ def test_rerope_duplicate_message_in_prompt(tmp_path: Path) -> None:
     r1 = mgr.prefill(compiled, seq_id=0)
     mgr.finalize_request(r1)
 
-    stats1 = mgr.stats()["tasks"][compiled.task_hash]
-    assert stats1["entry_count"] == 3
+    stats1 = _entries(mgr, compiled.task_hash)
+    assert len(stats1) == 3
 
     r2 = mgr.prefill(compiled, seq_id=0)
     assert r2.cache_hits == 4
     mgr.finalize_request(r2)
 
-    entries = {e["msg_hash"]: e for e in mgr.stats()["tasks"][compiled.task_hash]["entries"]}
-    assert entries[hash_message(dup_msg["role"], dup_msg["content"])]["reuse_count"] == 1
+    entries = _entries(mgr, compiled.task_hash)
+    assert entries[compiled.segments[1].content_hash]["reuse_count"] == 1
 
 
 def test_rerope_task_isolation_and_clear(tmp_path: Path) -> None:
@@ -257,7 +245,7 @@ def test_rerope_task_isolation_and_clear(tmp_path: Path) -> None:
 
     mgr.clear(task_hash=c_task1.task_hash)
     assert mgr.stats()["task_count"] == 1
-    assert c_task2.task_hash in mgr.stats()["tasks"]
+    assert _entries(mgr, c_task2.task_hash)
 
     mgr.clear()
     assert mgr.stats()["task_count"] == 0
@@ -306,48 +294,29 @@ def test_rerope_timestamps_immutable_insert_vs_last_used(tmp_path: Path) -> None
         _native.ContextConfig(n_ctx=256, n_batch=64, n_ubatch=32, n_seq_max=4, kv_unified=True),
     )
     pipeline = DefaultPromptPipeline(model)
-    clock = _StepClock(wall=1_000.0, mono=10.0)
-    mgr = ReRopeKvCacheManager(ctx, wall_clock=clock.read_wall, monotonic_clock=clock.read_mono)
+    mgr = ReRopeKvCacheManager(ctx)
 
     sys_msg = {"role": "system", "content": "Timestamp task system"}
     msg_a = {"role": "user", "content": "First user message"}
     msg_b = {"role": "user", "content": "Second user message"}
-    sys_hash = hash_message(sys_msg["role"], sys_msg["content"])
-    a_hash = hash_message(msg_a["role"], msg_a["content"])
-    b_hash = hash_message(msg_b["role"], msg_b["content"])
-
     c1 = pipeline.compile_chat([sys_msg, msg_a])
-    r1 = mgr.prefill(c1, seq_id=0)
-    f1 = mgr.finalize_request(r1)
-    assert f1.stored_timestamps[sys_hash] == (1_000.0, 1_000.0)
-    assert f1.stored_timestamps[a_hash] == (1_000.0, 1_000.0)
+    mgr.finalize_request(mgr.prefill(c1))
+    original = _entries(mgr, c1.task_hash)
+    assert len(original) == 2
+    for entry in original.values():
+        assert entry["first_inserted_at"] == entry["last_used_at"] > 0
 
-    clock.advance(25.0)
     c2 = pipeline.compile_chat([sys_msg, msg_a, msg_b])
-    r2 = mgr.prefill(c2, seq_id=0)
-    assert r2.segments[0].first_inserted_at == 1_000.0
-    assert r2.segments[0].last_used_at == 1_025.0
-    assert r2.segments[1].first_inserted_at == 1_000.0
-    assert r2.segments[1].last_used_at == 1_025.0
-    f2 = mgr.finalize_request(r2)
-    assert f2.stored_timestamps[b_hash] == (1_025.0, 1_025.0)
-    assert f2.cache_total_entries == 3
-
-    clock.advance(15.0)
-    st = mgr.stats()
-    task_st = st["tasks"][c1.task_hash]
-    assert task_st["first_inserted_at"] == 1_000.0
-    assert task_st["last_used_at"] == 1_025.0
-    entries = {e["msg_hash"]: e for e in task_st["entries"]}
-    assert entries[sys_hash]["first_inserted_at"] == 1_000.0
-    assert entries[sys_hash]["last_used_at"] == 1_025.0
-    assert entries[sys_hash]["age_seconds"] == pytest.approx(40.0)
-    assert entries[sys_hash]["idle_seconds"] == pytest.approx(15.0)
-    assert entries[b_hash]["first_inserted_at"] == 1_025.0
-    assert entries[b_hash]["last_used_at"] == 1_025.0
-    assert entries[b_hash]["age_seconds"] == pytest.approx(15.0)
-    assert entries[b_hash]["idle_seconds"] == pytest.approx(15.0)
-    assert mgr._tasks[c1.task_hash].entries[sys_hash].created_at == 1_000.0
+    r2 = mgr.prefill(c2)
+    assert mgr.finalize_request(r2).cache_total_entries == 3
+    entries = _entries(mgr, c1.task_hash)
+    for event in r2.segments[:2]:
+        assert event.first_inserted_at == original[event.msg_hash]["first_inserted_at"]
+        assert event.last_used_at > event.first_inserted_at
+        assert entries[event.msg_hash]["last_used_at"] == event.last_used_at
+        assert entries[event.msg_hash]["first_inserted_at"] == event.first_inserted_at
+    new = entries[c2.segments[2].content_hash]
+    assert new["first_inserted_at"] == new["last_used_at"]
 
 
 def test_rerope_pruning_prefers_keeping_frequently_reused(tmp_path: Path) -> None:
@@ -358,7 +327,6 @@ def test_rerope_pruning_prefers_keeping_frequently_reused(tmp_path: Path) -> Non
         _native.ContextConfig(n_ctx=256, n_batch=64, n_ubatch=32, n_seq_max=4, kv_unified=True),
     )
     pipeline = DefaultPromptPipeline(model)
-    clock = _StepClock()
     cfg = CachePruningConfig(
         max_entries=3,
         target_ratio=1.0,
@@ -369,8 +337,6 @@ def test_rerope_pruning_prefers_keeping_frequently_reused(tmp_path: Path) -> Non
     mgr = ReRopeKvCacheManager(
         ctx,
         pruning=cfg,
-        wall_clock=clock.read_wall,
-        monotonic_clock=clock.read_mono,
     )
 
     sys_msg = {"role": "system", "content": "Frequency pruning root"}
@@ -381,20 +347,18 @@ def test_rerope_pruning_prefers_keeping_frequently_reused(tmp_path: Path) -> Non
     c1 = pipeline.compile_chat([sys_msg, msg_hot, msg_cold])
     mgr.finalize_request(mgr.prefill(c1, seq_id=0))
 
-    clock.advance(5.0)
     c_hot = pipeline.compile_chat([sys_msg, msg_hot])
     mgr.finalize_request(mgr.prefill(c_hot, seq_id=0))
 
-    clock.advance(5.0)
     c_new = pipeline.compile_chat([sys_msg, msg_new])
     fin = mgr.finalize_request(mgr.prefill(c_new, seq_id=0))
     assert fin.evicted_entries == 1
     assert fin.cache_total_entries == 3
 
-    kept = set(mgr._tasks[c1.task_hash].entries.keys())
-    assert hash_message(msg_cold["role"], msg_cold["content"]) not in kept
-    assert hash_message(msg_hot["role"], msg_hot["content"]) in kept
-    assert hash_message(msg_new["role"], msg_new["content"]) in kept
+    kept = set(_entries(mgr, c1.task_hash).keys())
+    assert c1.segments[2].content_hash not in kept
+    assert c1.segments[1].content_hash in kept
+    assert c_new.segments[1].content_hash in kept
 
 
 def test_rerope_pruning_balances_recency_for_stale_frequent_entries(tmp_path: Path) -> None:
@@ -405,21 +369,18 @@ def test_rerope_pruning_balances_recency_for_stale_frequent_entries(tmp_path: Pa
         _native.ContextConfig(n_ctx=256, n_batch=64, n_ubatch=32, n_seq_max=4, kv_unified=True),
     )
     pipeline = DefaultPromptPipeline(model)
-    clock = _StepClock()
     cfg = CachePruningConfig(
         max_entries=3,
         target_ratio=1.0,
         recency_weight=1.0,
         frequency_weight=0.5,
-        recency_half_life_seconds=60.0,
-        recency_half_life_requests=100,
+        recency_half_life_seconds=0,
+        recency_half_life_requests=1,
         pin_task_root=False,
     )
     mgr = ReRopeKvCacheManager(
         ctx,
         pruning=cfg,
-        wall_clock=clock.read_wall,
-        monotonic_clock=clock.read_mono,
     )
 
     sys_msg = {"role": "system", "content": "Decay root"}
@@ -430,19 +391,18 @@ def test_rerope_pruning_balances_recency_for_stale_frequent_entries(tmp_path: Pa
     c_stale = pipeline.compile_chat([sys_msg, msg_stale])
     for _ in range(6):
         mgr.finalize_request(mgr.prefill(c_stale, seq_id=0))
-        clock.advance(1.0)
 
     # Ten half-lives later, msg_stale has negligible recency despite reuse_count=5.
-    clock.advance(600.0)
+    for _ in range(10):
+        mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg])))
     mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg, msg_fresh1]), seq_id=0))
-    clock.advance(1.0)
     fin = mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg, msg_fresh2]), seq_id=0))
 
     assert fin.evicted_entries == 1
-    kept = set(mgr._tasks[c_stale.task_hash].entries.keys())
-    assert hash_message(msg_stale["role"], msg_stale["content"]) not in kept
-    assert hash_message(msg_fresh1["role"], msg_fresh1["content"]) in kept
-    assert hash_message(msg_fresh2["role"], msg_fresh2["content"]) in kept
+    kept = set(_entries(mgr, c_stale.task_hash).keys())
+    assert c_stale.segments[1].content_hash not in kept
+    assert pipeline.compile_chat([sys_msg, msg_fresh1]).segments[1].content_hash in kept
+    assert pipeline.compile_chat([sys_msg, msg_fresh2]).segments[1].content_hash in kept
 
 
 def test_rerope_pruning_reuse_density_breaks_same_recency_ties(tmp_path: Path) -> None:
@@ -453,21 +413,18 @@ def test_rerope_pruning_reuse_density_breaks_same_recency_ties(tmp_path: Path) -
         _native.ContextConfig(n_ctx=256, n_batch=64, n_ubatch=32, n_seq_max=4, kv_unified=True),
     )
     pipeline = DefaultPromptPipeline(model)
-    clock = _StepClock()
     cfg = CachePruningConfig(
         max_entries=3,
         target_ratio=1.0,
         recency_weight=1.0,
         frequency_weight=1.0,
-        recency_half_life_seconds=60.0,
-        recency_half_life_requests=100,
+        recency_half_life_seconds=0,
+        recency_half_life_requests=10,
         pin_task_root=False,
     )
     mgr = ReRopeKvCacheManager(
         ctx,
         pruning=cfg,
-        wall_clock=clock.read_wall,
-        monotonic_clock=clock.read_mono,
     )
 
     sys_msg = {"role": "system", "content": "Density root"}
@@ -476,45 +433,38 @@ def test_rerope_pruning_reuse_density_breaks_same_recency_ties(tmp_path: Path) -
     msg_trigger = {"role": "user", "content": "Fourth trigger entry"}
 
     mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg, msg_old]), seq_id=0))
-    clock.advance(10.0)
     mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg, msg_old]), seq_id=0))
 
-    clock.advance(300.0)
+    for _ in range(50):
+        mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg])))
     mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg, msg_young]), seq_id=0))
-    clock.advance(5.0)
     mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg, msg_young]), seq_id=0))
-    clock.advance(5.0)
     # Same last_used timestamp and reuse_count=2 for both msg_old and msg_young:
     mgr.finalize_request(
         mgr.prefill(pipeline.compile_chat([sys_msg, msg_old, msg_young]), seq_id=0)
     )
 
-    task_entries = mgr._tasks[pipeline.compile_chat([sys_msg]).task_hash].entries
-    old_entry = task_entries[hash_message(msg_old["role"], msg_old["content"])]
-    young_entry = task_entries[hash_message(msg_young["role"], msg_young["content"])]
-    assert old_entry.reuse_count == young_entry.reuse_count == 2
-    assert old_entry.last_used_mono == young_entry.last_used_mono
-    assert old_entry.first_inserted_mono < young_entry.first_inserted_mono
-    assert mgr.entry_retention_score(young_entry) > mgr.entry_retention_score(old_entry)
+    task_entries = _entries(mgr, pipeline.compile_chat([sys_msg]).task_hash)
+    old_entry = task_entries[pipeline.compile_chat([sys_msg, msg_old]).segments[1].content_hash]
+    young_entry = task_entries[pipeline.compile_chat([sys_msg, msg_young]).segments[1].content_hash]
+    assert old_entry["reuse_count"] == young_entry["reuse_count"] == 2
+    assert old_entry["last_used_at"] == young_entry["last_used_at"]
+    assert old_entry["first_inserted_at"] < young_entry["first_inserted_at"]
+    assert young_entry["retention_score"] > old_entry["retention_score"]
 
-    clock.advance(1.0)
-    fin = mgr.finalize_request(
-        mgr.prefill(pipeline.compile_chat([sys_msg, msg_trigger]), seq_id=0)
-    )
+    fin = mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg, msg_trigger]), seq_id=0))
     # One sighting loses to both proven entries. A second sighting inherits the
     # rejected entry's history and displaces the less frequently reused chunk.
     assert fin.evicted_entries == fin.stored_entries == 0
     assert mgr.stats()["ghost_entries"] == 1
-    clock.advance(1.0)
-    fin = mgr.finalize_request(
-        mgr.prefill(pipeline.compile_chat([sys_msg, msg_trigger]), seq_id=0)
-    )
+    fin = mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg, msg_trigger]), seq_id=0))
     assert fin.evicted_entries == fin.stored_entries == 1
-    trigger = task_entries[hash_message(msg_trigger["role"], msg_trigger["content"])]
-    assert trigger.reuse_count == 1
-    assert trigger.first_inserted_mono < trigger.last_used_mono
-    assert hash_message(msg_old["role"], msg_old["content"]) not in task_entries
-    assert hash_message(msg_young["role"], msg_young["content"]) in task_entries
+    task_entries = _entries(mgr, pipeline.compile_chat([sys_msg]).task_hash)
+    trigger = task_entries[pipeline.compile_chat([sys_msg, msg_trigger]).segments[1].content_hash]
+    assert trigger["reuse_count"] == 1
+    assert trigger["first_inserted_at"] < trigger["last_used_at"]
+    assert pipeline.compile_chat([sys_msg, msg_old]).segments[1].content_hash not in task_entries
+    assert pipeline.compile_chat([sys_msg, msg_young]).segments[1].content_hash in task_entries
 
 
 def test_rerope_global_budget_oversized_and_manual_prune(
@@ -527,7 +477,6 @@ def test_rerope_global_budget_oversized_and_manual_prune(
         _native.ContextConfig(n_ctx=256, n_batch=64, n_ubatch=32, n_seq_max=4, kv_unified=True),
     )
     pipeline = DefaultPromptPipeline(model)
-    clock = _StepClock()
 
     # 1. Config validation
     with pytest.raises(ValueError, match="max_bytes"):
@@ -548,8 +497,6 @@ def test_rerope_global_budget_oversized_and_manual_prune(
     mgr = ReRopeKvCacheManager(
         ctx,
         pruning=cfg,
-        wall_clock=clock.read_wall,
-        monotonic_clock=clock.read_mono,
     )
     sys_msg = {"role": "system", "content": "Pinned system root"}
     m1 = {"role": "user", "content": "Msg one"}
@@ -559,15 +506,14 @@ def test_rerope_global_budget_oversized_and_manual_prune(
     task_hash = hash_message(sys_msg["role"], sys_msg["content"])
 
     mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg, m1, m2, m3]), seq_id=0))
-    clock.advance(2.0)
     fin = mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_msg, m3, m4]), seq_id=0))
     assert fin.evicted_entries == 1
     assert fin.cache_total_entries == 4
-    kept = mgr._tasks[task_hash].entries
-    assert kept[task_hash].pinned is False
-    assert hash_message(m1["role"], m1["content"]) not in kept
-    assert hash_message(m3["role"], m3["content"]) in kept
-    assert hash_message(m4["role"], m4["content"]) in kept
+    kept = _entries(mgr, task_hash)
+    assert kept[pipeline.compile_chat([sys_msg]).segments[0].content_hash]["pinned"] is False
+    assert pipeline.compile_chat([sys_msg, m1]).segments[1].content_hash not in kept
+    assert pipeline.compile_chat([sys_msg, m3]).segments[1].content_hash in kept
+    assert pipeline.compile_chat([sys_msg, m4]).segments[1].content_hash in kept
     assert mgr.prune(max_entries=2, task_hash=task_hash).remaining_entries == 2
 
     # Add second task to test isolated manual prune + empty-task cleanup
@@ -577,8 +523,8 @@ def test_rerope_global_budget_oversized_and_manual_prune(
     assert mgr.stats()["task_count"] == 2
     p_task2 = mgr.prune(max_entries=0, task_hash=t2_hash, include_pinned=True)
     assert p_task2.evicted_entries == 2
-    assert t2_hash not in mgr.stats()["tasks"]
-    assert task_hash in mgr.stats()["tasks"]
+    assert not _entries(mgr, t2_hash)
+    assert _entries(mgr, task_hash)
 
     assert mgr.prune(max_entries=0, task_hash=task_hash).remaining_entries == 0
 
@@ -592,11 +538,8 @@ def test_rerope_global_budget_oversized_and_manual_prune(
             min_age_seconds=50.0,
             pin_task_root=False,
         ),
-        wall_clock=clock.read_wall,
-        monotonic_clock=clock.read_mono,
     )
     age_mgr.finalize_request(age_mgr.prefill(pipeline.compile_chat([m1]), seq_id=0))
-    clock.advance(100.0)
     age_mgr.finalize_request(age_mgr.prefill(pipeline.compile_chat([sys_msg, m2]), seq_id=0))
     fin_age = age_mgr.finalize_request(age_mgr.prefill(pipeline.compile_chat([m3]), seq_id=0))
     assert fin_age.evicted_entries == 1
@@ -606,7 +549,7 @@ def test_rerope_global_budget_oversized_and_manual_prune(
     small_compiled = pipeline.compile_chat([sys_msg])
     probe_mgr = ReRopeKvCacheManager(ctx)
     probe_mgr.finalize_request(probe_mgr.prefill(small_compiled, seq_id=0))
-    small_bytes = probe_mgr._tasks[small_compiled.task_hash].size_bytes
+    small_bytes = probe_mgr.stats()["total_bytes"]
 
     long_msg = {"role": "user", "content": " ".join(f"word{i}" for i in range(12))}
     capped_mgr = ReRopeKvCacheManager(
@@ -619,7 +562,7 @@ def test_rerope_global_budget_oversized_and_manual_prune(
     )
     assert fin_big.stored_entries == 0
     assert fin_big.cache_total_entries == 1
-    assert small_compiled.task_hash in capped_mgr._tasks[small_compiled.task_hash].entries
+    assert small_compiled.segments[0].content_hash in _entries(capped_mgr, small_compiled.task_hash)
 
 
 def test_rerope_negative_and_positive_delta_shift(tmp_path: Path) -> None:
@@ -721,7 +664,7 @@ def test_rerope_max_tokens_per_chunk_splitting_and_partial_reuse(
 
     # Stored entries = 1 (system) + expected_chunks (split user message)
     assert f1.stored_entries == 1 + expected_chunks
-    task_entries = mgr.stats()["tasks"][c1.task_hash]["entries"]
+    task_entries = _entries(mgr, c1.task_hash).values()
     assert len(task_entries) == 1 + expected_chunks
     assert all(e["n_tokens"] <= 24 for e in task_entries)
     chunk_events = [s for s in r1.segments if "#chunk" in s.name]
@@ -770,14 +713,11 @@ def test_rerope_eviction_ranks_all_tasks_together(
         _native.ContextConfig(n_ctx=256, n_batch=64, n_ubatch=32, n_seq_max=4, kv_unified=True),
     )
     pipeline = DefaultPromptPipeline(model)
-    clock = _StepClock()
 
     # Budget allows 5 entries (target_ratio=1.0 so we test exact eviction priority).
     mgr = ReRopeKvCacheManager(
         ctx,
         pruning=CachePruningConfig(max_entries=5, target_ratio=1.0, pin_task_root=True),
-        wall_clock=clock.read_wall,
-        monotonic_clock=clock.read_mono,
     )
 
     sys_a = {"role": "system", "content": "Task A system"}
@@ -789,45 +729,50 @@ def test_rerope_eviction_ranks_all_tasks_together(
 
     # 1. Task B runs with [sys_b, b_live] (2 entries, both live on Task B)
     mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_b, b_live]), seq_id=0))
-    clock.advance(1.0)
 
     # 2. Task A runs with [sys_a, a_oneshot, a_keep] (total 5 entries)
     mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_a, a_oneshot, a_keep]), seq_id=0))
-    clock.advance(1.0)
 
     # The oldest item is B's system message, even though A introduced the new chunk.
-    fin = mgr.finalize_request(
-        mgr.prefill(pipeline.compile_chat([sys_a, a_keep, a_new]), seq_id=0)
-    )
+    fin = mgr.finalize_request(mgr.prefill(pipeline.compile_chat([sys_a, a_keep, a_new]), seq_id=0))
     assert fin.evicted_entries == 1
     tb_hash = hash_message(sys_b["role"], sys_b["content"])
     ta_hash = hash_message(sys_a["role"], sys_a["content"])
-    assert hash_message(b_live["role"], b_live["content"]) in mgr._tasks[tb_hash].entries
-    assert tb_hash not in mgr._tasks[tb_hash].entries
-    assert hash_message(a_oneshot["role"], a_oneshot["content"]) in mgr._tasks[ta_hash].entries
+    assert pipeline.compile_chat([sys_b, b_live]).segments[1].content_hash in _entries(mgr, tb_hash)
+    assert pipeline.compile_chat([sys_b]).segments[0].content_hash not in _entries(mgr, tb_hash)
+    assert pipeline.compile_chat([sys_a, a_oneshot]).segments[1].content_hash in _entries(
+        mgr, ta_hash
+    )
 
 
-def test_find_gemma4_tool_spans() -> None:
-    from covas_inference.prompt.pipeline import _find_gemma4_tool_spans
-
+def test_find_gemma4_tool_spans(tmp_path: Path) -> None:
+    path = write_tiny_llama_gguf(tmp_path / "gemma-template.gguf")
+    pipeline = DefaultPromptPipeline(_native.Model.load(_native.ModelConfig(str(path))))
     text = (
         "<bos><|turn>system\nYou are COVAS."
         '<|tool>declaration:fire{description:<|"|>shoot<|"|>}<tool|>'
         '<|tool>declaration:holdFire{description:<|"|>stop<|"|>}<tool|>'
         "<turn|>\n"
     )
-    spans = _find_gemma4_tool_spans(text, ["fire", "holdFire"])
-    assert spans is not None
-    assert len(spans) == 2
-    assert text[: spans[0][0]] == "<bos><|turn>system\nYou are COVAS."
-    assert text[spans[0][0] : spans[0][1]] == (
-        '<|tool>declaration:fire{description:<|"|>shoot<|"|>}<tool|>'
-    )
-    assert text[spans[1][0] : spans[1][1]] == (
-        '<|tool>declaration:holdFire{description:<|"|>stop<|"|>}<tool|>'
-    )
-    assert text[spans[1][1] :] == "<turn|>\n"
-    assert _find_gemma4_tool_spans(text, ["fire", "wrongName"]) is None
+
+    def tool_segments(names: list[str]) -> list[str]:
+        tools = [
+            {"type": "function", "function": {"name": n, "parameters": {"type": "object"}}}
+            for n in names
+        ]
+        compiled = pipeline.compile_chat(
+            [{"role": "system", "content": text}],
+            tools=tools,
+            custom_template="{{ messages[0].content }}",
+            add_generation_prompt=False,
+        )
+        return [s.text for s in compiled.segments if s.role == "tool_def"]
+
+    assert tool_segments(["fire", "holdFire"]) == [
+        '<|tool>declaration:fire{description:<|"|>shoot<|"|>}<tool|>',
+        '<|tool>declaration:holdFire{description:<|"|>stop<|"|>}<tool|>',
+    ]
+    assert not tool_segments(["fire", "wrongName"])
 
 
 def test_rerope_never_shifts_later_chunks_into_pos0(tmp_path: Path) -> None:
@@ -875,4 +820,4 @@ def test_rerope_never_shifts_later_chunks_into_pos0(tmp_path: Path) -> None:
     assert [s.status for s in res2.segments] == ["miss", "hit"]
     assert res2.segments[1].rerope_shift == len(tok_b)
     mgr.finalize_request(res2)
-    assert mgr._tasks["shared_task"].entries[hash_b].base_pos == 0
+    assert _entries(mgr, "shared_task")[hash_b]["base_pos"] == 0

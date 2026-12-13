@@ -1465,9 +1465,7 @@ def _write_transcript_markdown(
             p_res = "PASS" if obs.probe_passed else "FAIL"
             probe_badge = f" · **Probe `{obs.probe_name}`: {p_res}**"
         shift_str = (
-            f" · shift `{obs.min_shift:+d}..{obs.max_shift:+d}`"
-            if mode_name == "rerope"
-            else ""
+            f" · shift `{obs.min_shift:+d}..{obs.max_shift:+d}`" if mode_name == "rerope" else ""
         )
         lines.append(
             f"#### Turn {obs.turn} (Entries #{e_u}–#{e_a} · {obs.phase} · "
@@ -1581,20 +1579,9 @@ async def _run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 transcript_paths["server"] = str(tp)
     else:
-        from covas_inference import _native
-        from covas_inference.api import create_app
-        from covas_inference.engine import InferenceEngine, ReasoningConfig
-        from covas_inference.kv import (
-            CachePruningConfig,
-            PrefixKvCacheManager,
-            ReRopeKvCacheManager,
-        )
+        from covas_inference import InferenceEngine, ServerSettings, create_app
 
         modes_to_run = ["rerope", "prefix"] if args.kv_mode == "both" else [args.kv_mode]
-        pruning_cfg = CachePruningConfig(
-            max_bytes=int(args.kv_cache_max_mb * 1024 * 1024) if args.kv_cache_max_mb > 0 else 0,
-            max_entries=args.kv_cache_max_entries,
-        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             if use_synthetic:
@@ -1606,57 +1593,41 @@ async def _run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 model_path = Path(args.model)
                 model_id = args.model_alias or model_path.stem
 
-            _native.init_backend()
-            _native.set_log_level(_native.LogLevel.WARN)
-            model = _native.Model.load(
-                _native.ModelConfig(model_path=str(model_path), n_gpu_layers=args.n_gpu_layers)
-            )
-            info = model.info()
-            model_info_out = {
-                "description": info.description,
-                "n_layer": info.n_layer,
-                "n_embd": info.n_embd,
-                "n_head": info.n_head,
-                "n_head_kv": info.n_head_kv,
-                "n_ctx": n_ctx,
-                "type_k": args.type_k,
-                "type_v": args.type_v,
-            }
-            ctx = _native.Context(
-                model,
-                _native.ContextConfig(
+            recorded_transcript: list[dict[str, str]] | None = None
+            for mode in modes_to_run:
+                settings = ServerSettings(
+                    model_path=str(model_path),
+                    model_alias=model_id,
+                    n_gpu_layers=args.n_gpu_layers,
                     n_ctx=n_ctx,
                     n_batch=args.n_batch,
                     n_ubatch=args.n_ubatch,
                     n_seq_max=max(args.n_seq_max, 2),
                     kv_unified=True,
-                    swa_full=args.swa_full,
                     type_k=args.type_k,
                     type_v=args.type_v,
-                ),
-            )
-            reasoning_cfg = ReasoningConfig(default_enable_thinking=not use_no_think)
-
-            recorded_transcript: list[dict[str, str]] | None = None
-            for mode in modes_to_run:
-                ctx.kv_clear(False)
-                kv_mgr = (
-                    ReRopeKvCacheManager(
-                        ctx,
-                        pruning=pruning_cfg,
-                        max_tokens_per_chunk=args.max_tokens_per_chunk,
-                    )
-                    if mode == "rerope"
-                    else PrefixKvCacheManager(ctx, pruning=pruning_cfg)
+                    kv_cache_mode=mode,
+                    kv_cache_max_bytes=int(args.kv_cache_max_mb * 1024 * 1024)
+                    if args.kv_cache_max_mb > 0
+                    else 0,
+                    kv_cache_max_entries=args.kv_cache_max_entries,
+                    swa_full=args.swa_full,
+                    kv_cache_max_tokens_per_chunk=args.max_tokens_per_chunk,
+                    default_enable_thinking=not use_no_think,
                 )
-                engine = InferenceEngine(
-                    model=model,
-                    ctx=ctx,
-                    model_id=model_id,
-                    kv_manager=kv_mgr,
-                    reasoning_config=reasoning_cfg,
-                )
-                app = create_app(engine=engine)
+                engine = InferenceEngine.from_settings(settings)
+                info = engine.model_info
+                model_info_out = {
+                    "description": info.description,
+                    "n_layer": info.n_layer,
+                    "n_embd": info.n_embd,
+                    "n_head": info.n_head,
+                    "n_head_kv": info.n_head_kv,
+                    "n_ctx": n_ctx,
+                    "type_k": args.type_k,
+                    "type_v": args.type_v,
+                }
+                app = create_app(settings=settings, engine=engine)
                 try:
                     async with httpx.AsyncClient(
                         transport=httpx.ASGITransport(app=app),

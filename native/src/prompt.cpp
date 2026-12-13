@@ -645,15 +645,18 @@ std::vector<PromptSegment> PromptPipeline::segment_chat_session(
     return segments;
 }
 
+std::string task_message_hash(const std::string& role, const std::string& content) {
+    return sha256_hex(json{{"role", role}, {"content", content}}.dump());
+}
+
 CompiledPrompt PromptPipeline::compile_chat(const ChatSessionConfig& config) const {
-    // Match Python's canonical message digest. Template output and tools only
-    // affect the contents of individual chunks, never the task namespace.
+    // Identify the task before templates and tools change the rendered chunks.
     const auto system = std::find_if(config.messages.begin(), config.messages.end(),
         [](const ChatMessage& msg) { return msg.role == "system"; });
     std::string task_hash;
     if (!config.messages.empty()) {
         const auto& msg = system != config.messages.end() ? *system : config.messages.front();
-        task_hash = sha256_hex(json{{"role", msg.role}, {"content", msg.content}}.dump());
+        task_hash = task_message_hash(msg.role, msg.content);
     } else {
         task_hash = sha256_hex("[]");
     }

@@ -1,19 +1,13 @@
 # covas-inference
 
-Custom `llama.cpp`-based OpenAI-compatible inference server featuring a C++20 native API (`libcovas_native` + `nanobind` module `covas_inference._native`), pluggable prompt & KV-cache management layers, and a FastAPI HTTP/SSE frontend.
+An OpenAI-compatible inference server built on llama.cpp. The standalone server and Python frontend share one C++20 engine for generation, prompt compilation, KV caching, sizing, and metrics.
 
 ## Architecture
 
 ```
-HTTP / SSE (OpenAI API) ─▶ FastAPI (covas_inference.api)
-                                 │
-                                 ▼
-                         InferenceEngine (async lock + worker thread, GIL released)
-                           ├── PromptPipeline (covas_inference.prompt)
-                           ├── KvCacheManager  (covas_inference.kv: LCP reuse, shift, cp, snapshots)
-                           └── covas_inference._native (nanobind)
-                                 └── libcovas_native.so (C++20 RAII API)
-                                       └── llama.cpp (v1.1.1) + ggml (Vulkan / CPU / ROCm / CUDA)
+FastAPI HTTP/SSE → NativeEngineAdapter → nanobind ─┐
+                                                   ├→ libcovas_native → llama.cpp → ggml
+Standalone HTTP/SSE server ────────────────────────┘
 ```
 
 ## Build & Setup
@@ -86,9 +80,21 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 - `GET /v1/metrics` / `POST /v1/metrics/reset` — Aggregate & per-task cache, latency (TTFB/PP/TG), and eviction metrics
 - `GET /v1/metrics/stream` / `GET /v1/logs/stream` — Live SSE streams for metrics updates and structured per-request `[kv]`/`[pp]`/`[tg]`/`[cache]` processing events
 
-## Customizing Prompt & KV Handling
+## Using the engine from Python
 
-Subclass or implement the `PromptPipeline` (`covas_inference.prompt`) and `KvCacheManager` (`covas_inference.kv`) protocols and pass them directly into `InferenceEngine(..., prompt_pipeline=..., kv_manager=...)` and `create_app(engine=...)`.
+```python
+from covas_inference import GenerationRequest, InferenceEngine, ServerSettings
+
+async def run(model_path: str) -> str:
+    engine = InferenceEngine.from_settings(ServerSettings(model_path=model_path))
+    try:
+        result = await engine.generate(GenerationRequest(prompt="Hello", max_tokens=16))
+        return result.text
+    finally:
+        engine.close()
+```
+
+`InferenceEngine` is the async adapter for the native engine. Use `create_app(settings=settings)` to let FastAPI manage its lifetime. Direct imports from `covas_inference.engine` and the old constructor accepting Python prompt and KV implementations have been removed. The `covas_inference.prompt` and `covas_inference.kv` packages expose the native compiler and cache managers for inspection and tests. Change inference behavior in `native/src` so both frontends use it.
 
 ### Per-Task Re-RoPE KV Cache (`ReRopeKvCacheManager`, default)
 
@@ -110,9 +116,7 @@ Automatically selected for shiftable hybrid attention + recurrent models (e.g. *
 ### Prefix KV Cache (`PrefixKvCacheManager`)
 
 Available via `--kv-cache-mode prefix` (`COVAS_KV_CACHE_MODE=prefix`), and automatically selected as a fallback (`--kv-cache-mode auto`) for purely recurrent or non-shiftable models:
-- `prepare()` / `commit_tokens()` — Longest-common-prefix KV reuse and surgical divergence trimming (`kv_seq_rm`)
-- In-slot `STATE_SEQ_FLAG_PARTIAL_ONLY` checkpoints (for SWA `swa_full=False` and recurrent/hybrid rollback) + RAM full-state prefix snapshots
-- `shift_window()`, `copy_seq()`, `snapshot_seq()` / `restore_seq()` / `save_seq_file()` / `load_seq_file()`
+The native manager reuses the longest valid prefix and trims divergent tokens. Partial checkpoints support rollback on sliding-window and recurrent models. Full prefix snapshots allow switching between conversations on the same slot. Low-level sequence operations are available on `_native.Context`.
 
 ## Model Support & Compatibility Findings
 

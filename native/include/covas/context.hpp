@@ -39,6 +39,7 @@ public:
     uint32_t flags() const noexcept { return flags_; }
     bool empty() const noexcept;
 
+    bool move_to(const std::string& storage, Context& ctx, int32_t staging_seq_id = -1);
     bool to_ram();
     bool to_vram(Context* ctx = nullptr, int32_t staging_seq_id = -1);
     void release() noexcept;

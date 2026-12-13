@@ -26,6 +26,8 @@
 namespace nb = nanobind;
 using namespace covas;
 
+void bind_cache(nb::module_& m);
+
 NB_MODULE(_native, m) {
     m.doc() = "Native C++20 llama.cpp inference bindings for covas-inference";
 
@@ -803,6 +805,8 @@ NB_MODULE(_native, m) {
         .def("reset", &PyCancelToken::reset)
         .def_prop_ro("is_cancelled", &PyCancelToken::is_cancelled);
 
+    bind_cache(m);
+
     nb::class_<NativeEngine>(m, "NativeEngine")
         .def_static(
             "from_json",
@@ -870,6 +874,7 @@ NB_MODULE(_native, m) {
             nb::arg("on_event") = nb::none(),
             nb::arg("cancel_token") = nullptr
         )
+        .def_prop_ro("model", &NativeEngine::model)
         .def_prop_ro("model_id", &NativeEngine::model_id)
         .def("model_info_json", &NativeEngine::model_info_json, nb::call_guard<nb::gil_scoped_release>())
         .def("profile_json", &NativeEngine::profile_json, nb::call_guard<nb::gil_scoped_release>())

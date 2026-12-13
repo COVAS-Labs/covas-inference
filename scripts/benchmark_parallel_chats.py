@@ -32,10 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 
 
 _OPS_PROMPTS = [
-    (
-        "helios-ingest pod-7 entered CrashLoopBackOff with exit code 137; "
-        "state the immediate check."
-    ),
+    ("helios-ingest pod-7 entered CrashLoopBackOff with exit code 137; state the immediate check."),
     "Memory RSS hit 7.9 GiB against the 8 GiB limit on worker-east; recommend one mitigation.",
     (
         "Should we set Kubernetes terminationGracePeriodSeconds to 45s "
@@ -745,14 +742,7 @@ async def _run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 assign_distinct_seqs=(mode == "prefix"),
             )
     else:
-        from covas_inference import _native
-        from covas_inference.api import create_app
-        from covas_inference.engine import InferenceEngine
-        from covas_inference.kv import (
-            CachePruningConfig,
-            PrefixKvCacheManager,
-            ReRopeKvCacheManager,
-        )
+        from covas_inference import InferenceEngine, ServerSettings, create_app
 
         with tempfile.TemporaryDirectory() as tmpdir:
             if use_synthetic:
@@ -764,35 +754,6 @@ async def _run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 model_path = Path(args.model)
                 model_id = args.model_alias or model_path.stem
 
-            _native.init_backend()
-            _native.set_log_level(_native.LogLevel.WARN)
-            model = _native.Model.load(
-                _native.ModelConfig(model_path=str(model_path), n_gpu_layers=args.n_gpu_layers)
-            )
-            info = model.info()
-            model_info_out = {
-                "description": info.description,
-                "n_layer": info.n_layer,
-                "n_embd": info.n_embd,
-                "n_head": info.n_head,
-                "n_head_kv": info.n_head_kv,
-                "n_ctx": n_ctx,
-                "type_k": args.type_k,
-                "type_v": args.type_v,
-            }
-            ctx = _native.Context(
-                model,
-                _native.ContextConfig(
-                    n_ctx=n_ctx,
-                    n_batch=args.n_batch,
-                    n_ubatch=args.n_ubatch,
-                    n_seq_max=max(args.n_seq_max, 8),
-                    kv_unified=True,
-                    type_k=args.type_k,
-                    type_v=args.type_v,
-                ),
-            )
-
             configs_to_run: list[tuple[str, str, float]] = [
                 (f"rerope_{b:g}mb", "rerope", b) for b in budgets_mb
             ]
@@ -800,24 +761,37 @@ async def _run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 configs_to_run.append(("prefix", "prefix", 0.0))
 
             for run_label, mode, budget_mb in configs_to_run:
-                ctx.kv_clear(False)
-                if mode == "rerope":
-                    pruning_cfg = CachePruningConfig(
-                        max_bytes=int(budget_mb * 1024 * 1024),
-                        target_ratio=args.target_ratio,
-                        recency_weight=args.recency_weight,
-                        frequency_weight=args.frequency_weight,
-                        recency_half_life_seconds=args.half_life_seconds,
-                        recency_half_life_requests=args.half_life_requests,
-                        min_age_seconds=args.min_age_seconds,
-                        pin_task_root=args.pin_task_root,
-                    )
-                    kv_mgr: Any = ReRopeKvCacheManager(ctx, pruning=pruning_cfg)
-                else:
-                    kv_mgr = PrefixKvCacheManager(ctx)
-
-                engine = InferenceEngine(model=model, ctx=ctx, model_id=model_id, kv_manager=kv_mgr)
-                app = create_app(engine=engine)
+                settings = ServerSettings(
+                    model_path=str(model_path),
+                    model_alias=model_id,
+                    n_gpu_layers=args.n_gpu_layers,
+                    n_ctx=n_ctx,
+                    n_batch=args.n_batch,
+                    n_ubatch=args.n_ubatch,
+                    n_seq_max=max(args.n_seq_max, 8),
+                    kv_unified=True,
+                    type_k=args.type_k,
+                    type_v=args.type_v,
+                    kv_cache_mode=mode,
+                    kv_cache_max_bytes=int(budget_mb * 1024 * 1024),
+                    kv_cache_recency_weight=args.recency_weight,
+                    kv_cache_frequency_weight=args.frequency_weight,
+                    kv_cache_recency_half_life_seconds=args.half_life_seconds,
+                    kv_cache_recency_half_life_requests=args.half_life_requests,
+                )
+                engine = InferenceEngine.from_settings(settings)
+                info = engine.model_info
+                model_info_out = {
+                    "description": info.description,
+                    "n_layer": info.n_layer,
+                    "n_embd": info.n_embd,
+                    "n_head": info.n_head,
+                    "n_head_kv": info.n_head_kv,
+                    "n_ctx": n_ctx,
+                    "type_k": args.type_k,
+                    "type_v": args.type_v,
+                }
+                app = create_app(settings=settings, engine=engine)
                 try:
                     async with httpx.AsyncClient(
                         transport=httpx.ASGITransport(app=app),
@@ -856,13 +830,10 @@ async def _run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "max_tokens": max_tokens,
             "n_ctx": n_ctx,
             "cache_budgets_mb": budgets_mb,
-            "target_ratio": args.target_ratio,
             "recency_weight": args.recency_weight,
             "frequency_weight": args.frequency_weight,
             "half_life_seconds": args.half_life_seconds,
             "half_life_requests": args.half_life_requests,
-            "min_age_seconds": args.min_age_seconds,
-            "pin_task_root": args.pin_task_root,
             "stream": args.stream,
             "model_info": model_info_out,
         },
@@ -897,7 +868,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--n-gpu-layers", type=int, default=-1, help="GPU offload layers")
     parser.add_argument("--type-k", default="f16", help="K cache dtype")
     parser.add_argument("--type-v", default="f16", help="V cache dtype")
-    parser.add_argument("--target-ratio", type=float, default=0.80, help="Low-watermark ratio")
     parser.add_argument("--recency-weight", type=float, default=1.0, help="Recency score weight")
     parser.add_argument(
         "--frequency-weight", type=float, default=0.75, help="Frequency score weight"
@@ -907,15 +877,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--half-life-requests", type=int, default=20, help="Request half-life for decay"
-    )
-    parser.add_argument(
-        "--min-age-seconds", type=float, default=0.0, help="Soft protection grace window"
-    )
-    parser.add_argument(
-        "--pin-task-root",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Pin each task's system prompt against eviction (default: False)",
     )
     parser.add_argument("--think", action="store_true", help="Do not append /no_think")
     parser.add_argument("--stream", action="store_true", help="Use SSE streaming requests")

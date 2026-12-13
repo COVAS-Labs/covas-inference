@@ -22,6 +22,51 @@ double elapsed_ms(steady_clock_t::time_point t0) {
     return std::chrono::duration<double, std::milli>(steady_clock_t::now() - t0).count();
 }
 
+void add_telemetry(json& response, const PrefillResult& pre, const FinalizeResult& fin,
+                   double compile_ms, double ttfb_ms, double gen_ms, int32_t generated, double total_ms) {
+    const auto rate = [](int32_t tokens, double ms) { return ms > 0 ? 1000. * tokens / ms : 0.; };
+    const auto ttft = ttfb_ms > 0 ? ttfb_ms : compile_ms + pre.prefill_total_ms;
+    response["timings"] = {
+        {"ttfb_ms", ttft}, {"ttft_ms", ttft}, {"total_ms", total_ms}, {"prompt_compile_ms", compile_ms},
+        {"prefill_total_ms", pre.prefill_total_ms}, {"prefill_decode_ms", pre.prefill_decode_ms},
+        {"cache_restore_ms", pre.cache_restore_ms}, {"cache_rerope_ms", pre.cache_rerope_ms},
+        {"cache_store_ms", fin.cache_store_ms}, {"cache_prune_ms", fin.cache_prune_ms},
+        {"cache_rotate_ms", 0.}, {"cache_serialize_ms", fin.cache_serialize_ms},
+        {"generation_ms", gen_ms}, {"generation_tps", rate(generated, gen_ms)},
+        {"prompt_eval_tps", rate(pre.decoded_tokens, pre.prefill_decode_ms)},
+        {"effective_prompt_tps", rate(pre.prompt_tokens, pre.prefill_total_ms)},
+    };
+    auto segments = json::array();
+    for (const auto& seg : pre.segments) {
+        const auto it = fin.stored_blocks.find(seg.msg_hash);
+        const bool stored = it != fin.stored_blocks.end() && seg.status == "miss";
+        json item = {
+            {"index", seg.index}, {"name", seg.name}, {"role", seg.role}, {"msg_hash", seg.msg_hash},
+            {"start_pos", seg.start_pos}, {"end_pos", seg.end_pos}, {"n_tokens", seg.n_tokens},
+            {"status", seg.status}, {"rerope_shift", seg.rerope_shift}, {"reuse_count", seg.reuse_count},
+            {"kv_bytes", stored ? it->second.bytes : seg.kv_bytes}, {"restore_ms", seg.restore_ms},
+            {"stored", stored},
+        };
+        if (seg.cached_base_pos) item["cached_base_pos"] = *seg.cached_base_pos;
+        if (stored || seg.first_inserted_at > 0) {
+            item["first_inserted_at"] = stored ? it->second.first_inserted_at : seg.first_inserted_at;
+            item["last_used_at"] = stored ? it->second.last_used_at : seg.last_used_at;
+        }
+        segments.push_back(std::move(item));
+    }
+    response["covas_cache"] = {
+        {"mode", pre.mode}, {"enabled", pre.cache_enabled}, {"task_hash", pre.task_hash},
+        {"prompt_tokens", pre.prompt_tokens}, {"cached_tokens", pre.cached_tokens},
+        {"decoded_tokens", pre.decoded_tokens}, {"cache_hits", pre.cache_hits}, {"cache_misses", pre.cache_misses},
+        {"hit_ratio", pre.prompt_tokens ? double(pre.cached_tokens) / pre.prompt_tokens : 0.},
+        {"stored_entries", fin.stored_entries}, {"stored_bytes", fin.stored_bytes},
+        {"task_entry_count", fin.task_entry_count}, {"task_total_bytes", fin.task_total_bytes},
+        {"evicted_entries", fin.evicted_entries}, {"evicted_bytes", fin.evicted_bytes},
+        {"cache_total_entries", fin.cache_total_entries}, {"cache_total_bytes", fin.cache_total_bytes},
+        {"cache_pressure", fin.cache_pressure}, {"segments", std::move(segments)},
+    };
+}
+
 std::string normalize_content(const json& raw) {
     if (raw.is_null()) {
         return "";
@@ -107,8 +152,73 @@ std::vector<ChatTool> parse_tools(const json& arr) {
     return out;
 }
 
+std::string reasoning_effort(const json& req, const EngineConfig& config) {
+    return req.contains("reasoning_effort") && req["reasoning_effort"].is_string()
+        ? req["reasoning_effort"].get<std::string>() : config.default_reasoning_effort;
+}
+
+ChatSessionConfig parse_chat_config(const json& req, const EngineConfig& config) {
+    ChatSessionConfig scfg;
+    scfg.messages = parse_messages(req.value("messages", json::array()));
+    if (req.contains("tools") && !req["tools"].is_null()) {
+        scfg.tools = parse_tools(req["tools"]);
+    }
+    if (req.contains("tool_choice")) {
+        const auto& tc = req["tool_choice"];
+        if (tc.is_string()) {
+            scfg.tool_choice = tc.get<std::string>();
+        } else if (tc.is_object() && tc.value("type", "") == "function" && tc.contains("function")) {
+            scfg.tool_choice = "required";
+            scfg.allowed_tools = {tc["function"].value("name", "")};
+            if (std::none_of(scfg.tools.begin(), scfg.tools.end(), [&](const ChatTool& tool) {
+                    return tool.name == scfg.allowed_tools.front();
+                })) throw std::invalid_argument("tool_choice specifies an unknown function");
+        }
+    }
+    if (scfg.tool_choice != "none" && scfg.tool_choice != "auto" && scfg.tool_choice != "required")
+        throw std::invalid_argument("Invalid tool_choice");
+    if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+        for (const auto& [key, val] : req["chat_template_kwargs"].items())
+            scfg.chat_template_kwargs[key] = val.dump();
+    }
+    scfg.parallel_tool_calls = req.value("parallel_tool_calls", true);
+    scfg.add_generation_prompt = req.value("add_generation_prompt", true);
+    const auto effort = reasoning_effort(req, config);
+    if (req.contains("enable_thinking") && req["enable_thinking"].is_boolean()) {
+        scfg.enable_thinking = req["enable_thinking"].get<bool>();
+    } else if (effort == "none" || effort == "off") {
+        scfg.enable_thinking = false;
+    } else if (!effort.empty()) {
+        scfg.enable_thinking = true;
+    } else {
+        scfg.enable_thinking = config.default_enable_thinking;
+        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+            scfg.enable_thinking = req["chat_template_kwargs"].value("enable_thinking", scfg.enable_thinking);
+        }
+    }
+    scfg.reasoning_format = req.value("reasoning_format", config.default_reasoning_format);
+    if (req.contains("chat_template") && req["chat_template"].is_string()) {
+        scfg.custom_template = req["chat_template"].get<std::string>();
+    }
+    if (req.contains("grammar") && req["grammar"].is_string()) {
+        scfg.grammar = req["grammar"].get<std::string>();
+    }
+    scfg.json_schema = req.value("json_schema", "");
+    if (req.contains("response_format") && req["response_format"].is_object()) {
+        const auto& rf = req["response_format"];
+        if (rf.value("type", "") == "json_schema" && rf.contains("json_schema") &&
+            rf["json_schema"].contains("schema")) {
+            scfg.json_schema = rf["json_schema"]["schema"].dump();
+        }
+    }
+
+    return scfg;
+}
+
 SamplerConfig parse_sampler_config(const json& req) {
     SamplerConfig s;
+    s.typical_p = req.value("typical_p", s.typical_p);
+    s.penalty_last_n = req.value("penalty_last_n", s.penalty_last_n);
     if (req.contains("seed") && req["seed"].is_number_integer()) {
         s.seed = req["seed"].get<uint32_t>();
     }
@@ -222,6 +332,76 @@ size_t utf8_complete_prefix_len(const std::string& s, size_t limit) {
     return n;
 }
 
+class TokenLogprobs {
+public:
+    explicit TokenLogprobs(const json& req, int32_t offset = 0) : offset_(offset) {
+        if (req.contains("logprobs")) {
+            const auto& value = req["logprobs"];
+            if (value.is_number_integer()) k_ = value.get<int32_t>();
+            if (value.is_boolean() && value.get<bool>()) k_ = std::max(1, req.value("top_logprobs", 1));
+        }
+    }
+
+    void record(Context& ctx, Model& model, int32_t tok, const std::string& piece) {
+        if (k_ <= 0) return;
+        const auto top = ctx.get_top_logprobs(-1, k_);
+        float chosen_lp = 0.0f;
+        bool found_chosen = false;
+        json top_map = json::object();
+        for (const auto& tlp : top) {
+            const std::string tp = sanitize_utf8(model.token_to_piece(tlp.token, 0, false));
+            top_map[tp] = tlp.logprob;
+            if (tlp.token == tok) {
+                chosen_lp = tlp.logprob;
+                found_chosen = true;
+            }
+        }
+        if (!found_chosen) {
+            const auto logits = ctx.get_logits(-1);
+            if (tok >= 0 && static_cast<size_t>(tok) < logits.size()) {
+                const float max_l = *std::max_element(logits.begin(), logits.end());
+                double sum_exp = 0.0;
+                for (float l : logits) sum_exp += std::exp(static_cast<double>(l - max_l));
+                chosen_lp = static_cast<float>(static_cast<double>(logits[tok] - max_l) - std::log(sum_exp));
+            }
+        }
+        const std::string safe_piece = sanitize_utf8(piece);
+        ids_.push_back(tok);
+        tokens_.push_back(safe_piece);
+        values_.push_back(chosen_lp);
+        tops_.push_back(std::move(top_map));
+        offsets_.push_back(offset_);
+        offset_ += static_cast<int32_t>(safe_piece.size());
+        pending_ = true;
+    }
+
+    bool pending() const { return pending_; }
+
+    void attach(json& delta) {
+        if (!pending_) return;
+        delta["logprob"] = {{"token_id", ids_.back()}, {"token", tokens_.back()},
+                            {"logprob", values_.back()}, {"top_logprobs", tops_.back()}};
+        pending_ = false;
+    }
+
+    void finish(json& output) {
+        if (k_ <= 0) return;
+        output["logprobs"] = {{"tokens", std::move(tokens_)}, {"token_ids", std::move(ids_)},
+                              {"token_logprobs", std::move(values_)}, {"top_logprobs", std::move(tops_)},
+                              {"text_offset", std::move(offsets_)}};
+    }
+
+private:
+    int32_t k_ = 0;
+    int32_t offset_;
+    bool pending_ = false;
+    json ids_ = json::array();
+    json tokens_ = json::array();
+    json values_ = json::array();
+    json tops_ = json::array();
+    json offsets_ = json::array();
+};
+
 /// Holds back potential stop-string prefixes and incomplete UTF-8 byte sequences so
 /// stop strings never leak into streamed/final text and every emitted delta is valid UTF-8.
 class StopAndUtf8Buffer {
@@ -308,6 +488,10 @@ std::vector<std::string> parse_stops(const json& req) {
 }
 
 } // namespace
+
+ChatSessionConfig chat_config_from_json(const std::string& request_json) {
+    return parse_chat_config(json::parse(request_json), EngineConfig{});
+}
 
 NativeEngine::NativeEngine(const EngineConfig& config) : config_(config) {
     init_backend();
@@ -504,6 +688,14 @@ std::shared_ptr<NativeEngine> NativeEngine::from_json(const std::string& config_
             }
         }
     }
+    cfg.check_tensors = j.value("check_tensors", cfg.check_tensors);
+    cfg.kv_cache_checkpoints = j.value("kv_cache_checkpoints", cfg.kv_cache_checkpoints);
+    cfg.kv_cache_max_slot_checkpoints = j.value("kv_cache_max_slot_checkpoints", cfg.kv_cache_max_slot_checkpoints);
+    cfg.kv_cache_prefix_snapshots = j.value("kv_cache_prefix_snapshots", cfg.kv_cache_prefix_snapshots);
+    cfg.reasoning_budget_minimal = j.value("reasoning_budget_minimal", cfg.reasoning_budget_minimal);
+    cfg.reasoning_budget_low = j.value("reasoning_budget_low", cfg.reasoning_budget_low);
+    cfg.reasoning_budget_medium = j.value("reasoning_budget_medium", cfg.reasoning_budget_medium);
+    cfg.reasoning_budget_high = j.value("reasoning_budget_high", cfg.reasoning_budget_high);
     if (j.contains("default_max_tokens")) cfg.default_max_tokens = j["default_max_tokens"];
     if (j.contains("default_enable_thinking")) cfg.default_enable_thinking = j["default_enable_thinking"];
     if (j.contains("default_reasoning_effort") && j["default_reasoning_effort"].is_string()) {
@@ -539,47 +731,23 @@ std::string NativeEngine::chat_json(
     const auto t_req0 = steady_clock_t::now();
     const auto req = json::parse(request_json);
 
-    ChatSessionConfig scfg;
-    scfg.messages = parse_messages(req.value("messages", json::array()));
-    if (req.contains("tools") && !req["tools"].is_null()) {
-        scfg.tools = parse_tools(req["tools"]);
-    }
-    if (req.contains("tool_choice")) {
-        const auto& tc = req["tool_choice"];
-        if (tc.is_string()) {
-            scfg.tool_choice = tc.get<std::string>();
-        } else if (tc.is_object() && tc.value("type", "") == "function" && tc.contains("function")) {
-            scfg.tool_choice = "required";
-            scfg.allowed_tools = {tc["function"].value("name", "")};
-        }
-    }
-    scfg.parallel_tool_calls = req.value("parallel_tool_calls", true);
-    scfg.add_generation_prompt = req.value("add_generation_prompt", true);
-    const std::string effort = (req.contains("reasoning_effort") && req["reasoning_effort"].is_string())
-                                   ? req["reasoning_effort"].get<std::string>()
-                                   : config_.default_reasoning_effort;
-    if (req.contains("enable_thinking") && req["enable_thinking"].is_boolean()) {
-        scfg.enable_thinking = req["enable_thinking"].get<bool>();
-    } else if (effort == "none") {
-        scfg.enable_thinking = false;
-    } else if (!effort.empty()) {
-        scfg.enable_thinking = true;
-    } else {
-        scfg.enable_thinking = config_.default_enable_thinking;
-    }
-    scfg.reasoning_format = req.value("reasoning_format", config_.default_reasoning_format);
-    if (req.contains("chat_template") && req["chat_template"].is_string()) {
-        scfg.custom_template = req["chat_template"].get<std::string>();
-    }
-    if (req.contains("grammar") && req["grammar"].is_string()) {
-        scfg.grammar = req["grammar"].get<std::string>();
-    }
-    if (req.contains("response_format") && req["response_format"].is_object()) {
-        const auto& rf = req["response_format"];
-        if (rf.value("type", "") == "json_schema" && rf.contains("json_schema") &&
-            rf["json_schema"].contains("schema")) {
-            scfg.json_schema = rf["json_schema"]["schema"].dump();
-        }
+    auto scfg = parse_chat_config(req, config_);
+    const auto effort = reasoning_effort(req, config_);
+    bool template_effort = false;
+    if (!effort.empty()) {
+        const auto caps = model_->chat_template_caps(scfg.custom_template.empty() ?
+            config_.chat_template : scfg.custom_template);
+        const auto contains = [&](const auto& values) {
+            return std::find(values.begin(), values.end(), effort) != values.end();
+        };
+        if (contains(caps.reasoning_effort_rejected))
+            throw std::invalid_argument("reasoning_effort " + effort + " is rejected by the chat template");
+        const std::vector<std::string> standard{"none", "off", "minimal", "low", "medium", "high", "max"};
+        if (!contains(standard) && !contains(caps.reasoning_effort_levels))
+            throw std::invalid_argument("Unsupported reasoning_effort " + effort);
+        template_effort = caps.supports_reasoning_effort &&
+            ((effort != "none" && effort != "off") || contains(caps.reasoning_effort_levels));
+        if (template_effort) scfg.chat_template_kwargs.try_emplace("reasoning_effort", json(effort).dump());
     }
 
     const int32_t max_tokens = req.value("max_completion_tokens", req.value("max_tokens", config_.default_max_tokens));
@@ -587,10 +755,11 @@ std::string NativeEngine::chat_json(
     const bool use_cache = config_.kv_cache_enabled && req.value("use_cache", true);
 
     auto compiled = pipeline_->compile_chat(scfg);
+    const double compile_ms = elapsed_ms(t_req0);
     auto pre = kv_->prefill(compiled, seq_id, use_cache, cancel_flag, on_event);
 
     SamplerConfig samp_cfg = parse_sampler_config(req);
-    int32_t r_budget = resolve_reasoning_budget(effort, scfg.enable_thinking);
+    int32_t r_budget = template_effort ? -1 : resolve_reasoning_budget(effort, scfg.enable_thinking);
     if (req.contains("reasoning_budget") && req["reasoning_budget"].is_number_integer()) {
         r_budget = req["reasoning_budget"].get<int32_t>();
     }
@@ -617,6 +786,7 @@ std::string NativeEngine::chat_json(
     std::vector<int32_t> decoded_tokens;
     StopAndUtf8Buffer stop_buf(stops);
 
+    TokenLogprobs logprobs(req);
     auto emit_chat_piece = [&](const std::string& safe_txt, int32_t tok_id) {
         if (safe_txt.empty()) return;
         raw_accum += safe_txt;
@@ -636,12 +806,15 @@ std::string NativeEngine::chat_json(
                         };
                     }
                     if (!dj.empty()) {
+                        logprobs.attach(dj);
                         on_delta(dj.dump());
                     }
                 }
             }
         } else if (on_delta) {
-            on_delta(json{{"content", safe_txt}}.dump());
+            json delta = {{"content", safe_txt}};
+            logprobs.attach(delta);
+            on_delta(delta.dump());
         }
     };
 
@@ -682,7 +855,14 @@ std::string NativeEngine::chat_json(
 
             std::string safe_txt;
             const bool hit_stop = stop_buf.push(piece, safe_txt);
+            logprobs.record(*ctx_, *model_, tok, piece);
             emit_chat_piece(safe_txt, tok);
+            if (on_delta && logprobs.pending()) {
+                // A parser may buffer the token or emit several deltas for it.
+                json pending;
+                logprobs.attach(pending);
+                on_delta(pending.dump());
+            }
 
             if (hit_stop) {
                 finish_reason = "stop";
@@ -765,7 +945,7 @@ std::string NativeEngine::chat_json(
         fin.stored_bytes,
         fin.evicted_bytes,
         fin.evicted_entries,
-        pre.aborted,
+        pre.aborted, fin.stored_entries,
     });
 
     json tc_arr = json::array();
@@ -788,7 +968,7 @@ std::string NativeEngine::chat_json(
         msg_json["tool_calls"] = tc_arr;
     }
 
-    return json{
+    json out_json = {
         {"model", model_id_},
         {"message", msg_json},
         {"finish_reason", finish_reason},
@@ -798,16 +978,10 @@ std::string NativeEngine::chat_json(
             {"total_tokens", pre.prompt_tokens + n_gen},
             {"prompt_tokens_details", {{"cached_tokens", pre.cached_tokens}}},
         }},
-        {"timings", {
-            {"ttfb_ms", ttfb_ms > 0.0 ? ttfb_ms : pre.prefill_total_ms},
-            {"prefill_total_ms", pre.prefill_total_ms},
-            {"prefill_decode_ms", pre.prefill_decode_ms},
-            {"cache_restore_ms", pre.cache_restore_ms},
-            {"cache_rerope_ms", pre.cache_rerope_ms},
-            {"cache_store_ms", fin.cache_store_ms},
-            {"generation_ms", gen_ms},
-        }},
-    }.dump();
+    };
+    add_telemetry(out_json, pre, fin, compile_ms, ttfb_ms, gen_ms, n_gen, elapsed_ms(t_req0));
+    logprobs.finish(out_json);
+    return out_json.dump();
 }
 
 std::string NativeEngine::complete_json(
@@ -823,11 +997,8 @@ std::string NativeEngine::complete_json(
     const int32_t max_tokens = req.value("max_tokens", config_.default_max_tokens);
     const int32_t seq_id = req.value("seq_id", 0);
     const bool use_cache = config_.kv_cache_enabled && req.value("use_cache", true);
-    const int32_t logprobs_k = (req.contains("logprobs") && req["logprobs"].is_number_integer())
-        ? std::max(0, req["logprobs"].get<int32_t>())
-        : 0;
-
     auto compiled = pipeline_->compile_text(prompt_text, true);
+    const double compile_ms = elapsed_ms(t_req0);
     auto pre = kv_->prefill(compiled, seq_id, use_cache, cancel_flag, on_event);
 
     Sampler sampler(model_, parse_sampler_config(req), nullptr);
@@ -837,11 +1008,7 @@ std::string NativeEngine::complete_json(
     std::string out_text;
     std::vector<int32_t> decoded_tokens;
     StopAndUtf8Buffer stop_buf(stops);
-    json lp_tokens = json::array();
-    json lp_token_logprobs = json::array();
-    json lp_top_logprobs = json::array();
-    json lp_text_offset = json::array();
-    int32_t text_offset = static_cast<int32_t>(prompt_text.size());
+    TokenLogprobs logprobs(req, static_cast<int32_t>(prompt_text.size()));
 
     int32_t pos = pre.prompt_tokens;
     int32_t n_gen = 0;
@@ -861,43 +1028,16 @@ std::string NativeEngine::complete_json(
                 break;
             }
             const std::string piece = model_->token_to_piece(tok, 0, false);
-            if (logprobs_k > 0) {
-                const auto top = ctx_->get_top_logprobs(-1, logprobs_k);
-                float chosen_lp = 0.0f;
-                bool found_chosen = false;
-                json top_map = json::object();
-                for (const auto& tlp : top) {
-                    const std::string tp = sanitize_utf8(model_->token_to_piece(tlp.token, 0, false));
-                    top_map[tp] = tlp.logprob;
-                    if (tlp.token == tok) {
-                        chosen_lp = tlp.logprob;
-                        found_chosen = true;
-                    }
-                }
-                if (!found_chosen) {
-                    const auto logits = ctx_->get_logits(-1);
-                    if (tok >= 0 && static_cast<size_t>(tok) < logits.size()) {
-                        const float max_l = *std::max_element(logits.begin(), logits.end());
-                        double sum_exp = 0.0;
-                        for (float l : logits) sum_exp += std::exp(static_cast<double>(l - max_l));
-                        chosen_lp = static_cast<float>(static_cast<double>(logits[tok] - max_l) - std::log(sum_exp));
-                    }
-                }
-                const std::string safe_piece = sanitize_utf8(piece);
-                lp_tokens.push_back(safe_piece);
-                lp_token_logprobs.push_back(chosen_lp);
-                lp_top_logprobs.push_back(std::move(top_map));
-                lp_text_offset.push_back(text_offset);
-                text_offset += static_cast<int32_t>(safe_piece.size());
-            }
-
+            logprobs.record(*ctx_, *model_, tok, piece);
             ++n_gen;
             std::string safe_txt;
             const bool hit_stop = stop_buf.push(piece, safe_txt);
-            if (!safe_txt.empty()) {
+            if (!safe_txt.empty() || logprobs.pending()) {
                 out_text += safe_txt;
                 if (on_delta) {
-                    on_delta(json{{"text", safe_txt}}.dump());
+                    json delta = {{"text", safe_txt}};
+                    logprobs.attach(delta);
+                    on_delta(delta.dump());
                 }
             }
             if (hit_stop) {
@@ -940,7 +1080,7 @@ std::string NativeEngine::complete_json(
         pre.task_hash, pre.prompt_tokens, pre.cached_tokens, pre.decoded_tokens, n_gen,
         ttfb_ms > 0.0 ? ttfb_ms : pre.prefill_total_ms, pre.prefill_total_ms, pre.prefill_decode_ms,
         pre.cache_restore_ms, pre.cache_rerope_ms, fin.cache_store_ms, gen_ms,
-        fin.stored_bytes, fin.evicted_bytes, fin.evicted_entries, pre.aborted,
+        fin.stored_bytes, fin.evicted_bytes, fin.evicted_entries, pre.aborted, fin.stored_entries,
     });
 
     json out_json = {
@@ -954,14 +1094,8 @@ std::string NativeEngine::complete_json(
             {"prompt_tokens_details", {{"cached_tokens", pre.cached_tokens}}},
         }},
     };
-    if (logprobs_k > 0) {
-        out_json["logprobs"] = {
-            {"tokens", std::move(lp_tokens)},
-            {"token_logprobs", std::move(lp_token_logprobs)},
-            {"top_logprobs", std::move(lp_top_logprobs)},
-            {"text_offset", std::move(lp_text_offset)},
-        };
-    }
+    add_telemetry(out_json, pre, fin, compile_ms, ttfb_ms, gen_ms, n_gen, elapsed_ms(t_req0));
+    logprobs.finish(out_json);
     return out_json.dump();
 }
 

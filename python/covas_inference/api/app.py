@@ -44,13 +44,12 @@ from covas_inference.api.schemas import (
     Usage,
 )
 from covas_inference.config import ServerSettings
-from covas_inference.engine import (
+from covas_inference.metrics import LogEventBroadcaster
+from covas_inference.native_adapter import (
     GenerationRequest,
-    InferenceEngine,
-    ReasoningConfig,
+    NativeEngineAdapter,
     TokenLogprobInfo,
 )
-from covas_inference.metrics import LogEventBroadcaster
 
 logger = logging.getLogger(__name__)
 
@@ -122,173 +121,6 @@ def _backend_summary() -> dict[str, Any]:
     }
 
 
-def _build_engine_from_settings(settings: ServerSettings) -> InferenceEngine:
-    assert settings.model_path is not None
-    model_path = Path(settings.model_path)
-    model_id = settings.model_alias or model_path.stem
-
-    model_cfg = _native.ModelConfig(
-        model_path=str(model_path),
-        n_gpu_layers=settings.n_gpu_layers,
-        main_gpu=settings.main_gpu,
-        split_mode=settings.split_mode,
-        vocab_only=False,
-        check_tensors=settings.check_tensors,
-    )
-    model = _native.Model.load(model_cfg)
-
-    model_info = model.info()
-    wants_rerope = settings.kv_cache_mode in ("rerope", "auto")
-    can_try_rerope = wants_rerope and not model_info.is_recurrent
-
-    kv_unified = True if can_try_rerope else settings.kv_unified
-    n_seq_max = max(settings.n_seq_max, 2) if can_try_rerope else settings.n_seq_max
-
-    ctx_cfg = _native.ContextConfig(
-        n_ctx=settings.n_ctx,
-        n_batch=settings.n_batch,
-        n_ubatch=settings.n_ubatch,
-        n_seq_max=n_seq_max,
-        n_threads=settings.n_threads,
-        n_threads_batch=settings.n_threads_batch,
-        flash_attn=settings.flash_attn,
-        offload_kqv=settings.offload_kqv,
-        kv_unified=kv_unified,
-        swa_full=settings.swa_full,
-        type_k=settings.type_k,
-        type_v=settings.type_v,
-    )
-    ctx = _native.Context(model, ctx_cfg)
-
-    from covas_inference.kv import (
-        CachePruningConfig,
-        HybridReRopeKvCacheManager,
-        PrefixKvCacheManager,
-        ReRopeKvCacheManager,
-        probe_kv_memory_profile,
-        recommend_kv_cache_bytes,
-    )
-    from covas_inference.prompt import DefaultPromptPipeline
-
-    pipeline = DefaultPromptPipeline(model, default_chat_template=settings.chat_template)
-    supports_rerope = (
-        ctx.kv_unified
-        and ctx.n_seq_max >= 2
-        and ctx.memory_can_shift()
-        and not model_info.is_recurrent
-        and not model_info.is_hybrid
-    )
-    supports_hybrid_rerope = (
-        ctx.kv_unified
-        and ctx.n_seq_max >= 2
-        and ctx.memory_can_shift()
-        and model_info.is_hybrid
-        and not model_info.is_recurrent
-    )
-    will_use_hybrid = wants_rerope and supports_hybrid_rerope
-
-    resolved_max_bytes = settings.kv_cache_max_bytes
-    kv_profile = None
-    if resolved_max_bytes is None or will_use_hybrid:
-        kv_profile = probe_kv_memory_profile(
-            ctx,
-            type_k=settings.type_k,
-            type_v=settings.type_v,
-            probe_decay=will_use_hybrid,
-        )
-    if resolved_max_bytes is None and kv_profile is not None:
-        sizing = recommend_kv_cache_bytes(
-            ctx,
-            storage=settings.kv_cache_storage,
-            target_ctx_multiplier=settings.kv_cache_target_ctx_multiplier,
-            checkpoints_per_task=max(2, settings.kv_cache_max_slot_checkpoints),
-            profile=kv_profile,
-        )
-        resolved_max_bytes = sizing.recommended_bytes
-        logger.info(
-            "Auto-sized KV cache (%s): %.0f MiB (target=%d tok @ %.2f KiB/tok, "
-            "recr_ckpt=%.2f MiB, attn=%.0f MiB, recr=%.0f MiB%s%s)",
-            sizing.storage,
-            sizing.recommended_bytes / (1024 * 1024),
-            sizing.target_tokens,
-            sizing.profile.attn_bytes_per_token / 1024.0,
-            sizing.profile.recr_checkpoint_bytes / (1024 * 1024),
-            sizing.attn_budget_bytes / (1024 * 1024),
-            sizing.recr_budget_bytes / (1024 * 1024),
-            f", replay_window={kv_profile.replay_window} tok"
-            if kv_profile.replay_window is not None
-            else "",
-            f"; {sizing.cap_reason}" if sizing.capped else "",
-        )
-    pruning_cfg = CachePruningConfig(
-        max_bytes=resolved_max_bytes if resolved_max_bytes is not None else 0,
-        max_entries=settings.kv_cache_max_entries,
-        target_ratio=settings.kv_cache_target_ratio,
-        recency_weight=settings.kv_cache_recency_weight,
-        frequency_weight=settings.kv_cache_frequency_weight,
-        recency_half_life_seconds=settings.kv_cache_recency_half_life_seconds,
-        recency_half_life_requests=settings.kv_cache_recency_half_life_requests,
-        min_age_seconds=settings.kv_cache_min_age_seconds,
-        pin_task_root=settings.kv_cache_pin_task_root,
-    )
-    if wants_rerope and supports_rerope:
-        kv_manager = ReRopeKvCacheManager(
-            ctx,
-            pruning=pruning_cfg,
-            max_tokens_per_chunk=settings.kv_cache_max_tokens_per_chunk,
-            storage=settings.kv_cache_storage,
-        )
-    elif will_use_hybrid:
-        kv_manager = HybridReRopeKvCacheManager(
-            ctx,
-            pruning=pruning_cfg,
-            max_tokens_per_chunk=settings.kv_cache_max_tokens_per_chunk,
-            storage=settings.kv_cache_storage,
-            replay_window=kv_profile.replay_window if kv_profile is not None else None,
-            probe_curve=kv_profile.decay_curve if kv_profile is not None else None,
-        )
-    else:
-        if settings.kv_cache_mode == "rerope":
-            logger.warning(
-                "Model '%s' does not support Re-RoPE shifting "
-                "(is_recurrent=%s, is_hybrid=%s, n_swa=%d, swa_full=%s, can_shift=%s); "
-                "falling back to PrefixKvCacheManager with checkpoint/snapshot caching.",
-                model_id,
-                model_info.is_recurrent,
-                model_info.is_hybrid,
-                model_info.n_swa,
-                ctx.swa_full,
-                ctx.memory_can_shift(),
-            )
-        kv_manager = PrefixKvCacheManager(
-            ctx,
-            pruning=pruning_cfg,
-            storage=settings.kv_cache_storage,
-            enable_checkpoints=settings.kv_cache_checkpoints,
-            max_slot_checkpoints=settings.kv_cache_max_slot_checkpoints,
-            enable_prefix_snapshots=settings.kv_cache_prefix_snapshots,
-        )
-    reasoning_cfg = ReasoningConfig(
-        default_reasoning_format=settings.default_reasoning_format,
-        default_enable_thinking=settings.default_enable_thinking,
-        default_reasoning_effort=settings.default_reasoning_effort,
-        budget_by_effort={
-            "minimal": settings.reasoning_budget_minimal,
-            "low": settings.reasoning_budget_low,
-            "medium": settings.reasoning_budget_medium,
-            "high": settings.reasoning_budget_high,
-        },
-    )
-    return InferenceEngine(
-        model=model,
-        ctx=ctx,
-        model_id=model_id,
-        prompt_pipeline=pipeline,
-        kv_manager=kv_manager,
-        reasoning_config=reasoning_cfg,
-    )
-
-
 def _format_usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> Usage:
     return Usage(
         prompt_tokens=prompt_tokens,
@@ -358,6 +190,16 @@ def _log_completion_telemetry(
     )
 
 
+def _format_text_logprobs(items: list[TokenLogprobInfo]) -> dict[str, Any]:
+    return {
+        "tokens": [item.text for item in items],
+        "token_logprobs": [item.logprob for item in items],
+        "top_logprobs": [
+            {entry["token"]: entry["logprob"] for entry in item.top_logprobs} for item in items
+        ],
+    }
+
+
 def _format_chat_logprobs(items: list[TokenLogprobInfo]) -> ChatLogprobs | None:
     if not items:
         return None
@@ -376,7 +218,7 @@ def _format_chat_logprobs(items: list[TokenLogprobInfo]) -> ChatLogprobs | None:
 
 def create_app(
     settings: ServerSettings | None = None,
-    engine: InferenceEngine | None = None,
+    engine: NativeEngineAdapter | None = None,
 ) -> FastAPI:
     """Create the OpenAI-compatible FastAPI application."""
 
@@ -394,8 +236,6 @@ def create_app(
         if engine is not None:
             app.state.engine = engine
         elif cfg.model_path is not None:
-            from covas_inference.native_adapter import NativeEngineAdapter
-
             logger.info("Loading GGUF model via native C++ engine from %s", cfg.model_path)
             app.state.engine = NativeEngineAdapter.from_settings(cfg)
         else:
@@ -405,14 +245,14 @@ def create_app(
             yield
         finally:
             log_broadcaster.detach()
-            active: InferenceEngine | None = app.state.engine
+            active: NativeEngineAdapter | None = app.state.engine
             if owns_engine and active is not None:
                 active.close()
 
     app = FastAPI(
         title="covas-inference",
         version="0.3.6",
-        description="llama.cpp native inference server with pluggable prompt & KV cache management",
+        description="Native llama.cpp inference server with prompt and KV caching",
         lifespan=lifespan,
     )
     app.state.settings = cfg
@@ -437,14 +277,13 @@ def create_app(
     async def value_err_handler(_request: Request, exc: ValueError) -> JSONResponse:
         return _openai_error(400, str(exc), err_type="invalid_request_error")
 
-    def require_engine(request: Request) -> InferenceEngine:
-        eng: InferenceEngine | None = request.app.state.engine
+    def require_engine(request: Request) -> NativeEngineAdapter:
+        eng: NativeEngineAdapter | None = request.app.state.engine
         if eng is None:
             raise HTTPException(
                 status_code=503,
                 detail=(
-                    "No model is currently loaded "
-                    "(start server with --model or COVAS_MODEL_PATH)"
+                    "No model is currently loaded (start server with --model or COVAS_MODEL_PATH)"
                 ),
             )
         return eng
@@ -460,7 +299,7 @@ def create_app(
 
     @app.get("/health", response_model=HealthResponse)
     async def health(request: Request) -> HealthResponse:
-        eng: InferenceEngine | None = request.app.state.engine
+        eng: NativeEngineAdapter | None = request.app.state.engine
         return HealthResponse(
             status="ok" if eng is not None else "no_model",
             model_loaded=eng is not None,
@@ -470,7 +309,7 @@ def create_app(
 
     @app.get("/v1/models", response_model=ModelList)
     async def list_models(request: Request) -> ModelList:
-        eng: InferenceEngine | None = request.app.state.engine
+        eng: NativeEngineAdapter | None = request.app.state.engine
         if eng is None:
             return ModelList(data=[])
         info = eng.model_info
@@ -482,9 +321,7 @@ def create_app(
                 "description": info.description,
                 "n_vocab": info.n_vocab,
                 "n_ctx_train": info.n_ctx_train,
-                "n_ctx": eng.ctx.n_ctx,
-                "n_ctx_seq": eng.ctx.n_ctx_seq,
-                "n_seq_max": eng.ctx.n_seq_max,
+                **eng.context_info,
                 "n_layer": info.n_layer,
                 "n_params": info.n_params,
                 "chat_template_caps": {
@@ -509,12 +346,7 @@ def create_app(
     @app.get("/v1/models/profile")
     async def model_profile(request: Request) -> dict[str, Any]:
         eng = require_engine(request)
-        if hasattr(eng, "get_profile"):
-            return await eng.get_profile()
-        from covas_inference.kv import probe_kv_memory_profile
-
-        prof = probe_kv_memory_profile(eng.ctx, type_k=cfg.type_k, type_v=cfg.type_v)
-        return prof.to_dict()
+        return await eng.get_profile()
 
     @app.post("/v1/chat/completions", response_model=None)
     async def chat_completions(
@@ -525,9 +357,7 @@ def create_app(
         max_tokens = (
             body.max_completion_tokens
             if body.max_completion_tokens is not None
-            else (
-                body.max_tokens if body.max_tokens is not None else cfg.default_max_tokens
-            )
+            else (body.max_tokens if body.max_tokens is not None else cfg.default_max_tokens)
         )
         raw_messages: list[dict[str, Any]] = []
         for m in body.messages:
@@ -664,9 +494,7 @@ def create_app(
                                 delta=ChatDelta(
                                     content=chunk.text if chunk.text else None,
                                     reasoning_content=(
-                                        chunk.reasoning_content
-                                        if chunk.reasoning_content
-                                        else None
+                                        chunk.reasoning_content if chunk.reasoning_content else None
                                     ),
                                     tool_calls=chunk.tool_calls,
                                 ),
@@ -792,16 +620,9 @@ def create_app(
                 cache_model,
                 timings_model,
             )
-            lp_payload = None
-            if body.logprobs is not None:
-                lp_payload = {
-                    "tokens": [x.text for x in result.logprobs],
-                    "token_logprobs": [x.logprob for x in result.logprobs],
-                    "top_logprobs": [
-                        {e["token"]: e["logprob"] for e in x.top_logprobs}
-                        for x in result.logprobs
-                    ],
-                }
+            lp_payload = (
+                _format_text_logprobs(result.logprobs) if body.logprobs is not None else None
+            )
             return CompletionResponse(
                 id=req_id,
                 created=created,
@@ -830,12 +651,21 @@ def create_app(
             final_cache: CacheUsageDetail | None = None
             final_timings: RequestTimings | None = None
             async for chunk in eng.stream_generate(gen_req):
-                if chunk.text:
+                if chunk.text or chunk.logprob is not None:
                     delta_chunk = CompletionChunk(
                         id=req_id,
                         created=created,
                         model=eng.model_id,
-                        choices=[CompletionChoice(text=chunk.text, index=0, finish_reason=None)],
+                        choices=[
+                            CompletionChoice(
+                                text=chunk.text,
+                                index=0,
+                                finish_reason=None,
+                                logprobs=_format_text_logprobs([chunk.logprob])
+                                if chunk.logprob
+                                else None,
+                            )
+                        ],
                     )
                     yield f"data: {delta_chunk.model_dump_json()}\n\n"
 
@@ -979,11 +809,7 @@ def create_app(
         async def sse_metrics() -> AsyncIterator[str]:
             try:
                 initial = await eng.get_metrics(recent=clamped_recent, task_hash=task_hash)
-                yield (
-                    f"id: {initial['version']}\n"
-                    f"event: metrics\n"
-                    f"data: {json.dumps(initial)}\n\n"
-                )
+                yield (f"id: {initial['version']}\nevent: metrics\ndata: {json.dumps(initial)}\n\n")
                 while True:
                     if await request.is_disconnected():
                         break
@@ -999,11 +825,7 @@ def create_app(
                         except asyncio.QueueEmpty:
                             break
                     snap = await eng.get_metrics(recent=clamped_recent, task_hash=task_hash)
-                    yield (
-                        f"id: {snap['version']}\n"
-                        f"event: metrics\n"
-                        f"data: {json.dumps(snap)}\n\n"
-                    )
+                    yield (f"id: {snap['version']}\nevent: metrics\ndata: {json.dumps(snap)}\n\n")
             finally:
                 eng.metrics.unsubscribe(loop, q)
 

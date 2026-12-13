@@ -54,8 +54,14 @@ void MetricsCollector::record(const RequestMetricRecord& rec) {
         }
         ttfb_samples_ms_.push_back(rec.ttfb_ms);
     }
+    stored_entries_ += rec.stored_entries;
+    if (!recent_.empty() && recent_.back().task_hash != rec.task_hash) ++task_switches_;
+    auto& task = by_task_[rec.task_hash];
+    ++task.requests;
+    task.prompt += rec.prompt_tokens;
+    task.cached += rec.cached_tokens;
     recent_.push_back(rec);
-    while (recent_.size() > 64) {
+    while (recent_.size() > 100) {
         recent_.pop_front();
     }
 }
@@ -79,6 +85,8 @@ void MetricsCollector::reset() {
     evicted_entries_ = 0;
     ttfb_samples_ms_.clear();
     recent_.clear();
+    by_task_.clear();
+    task_switches_ = stored_entries_ = 0;
 }
 
 std::string MetricsCollector::snapshot_json(const std::string& kv_stats_json) const {
@@ -126,11 +134,20 @@ std::string MetricsCollector::snapshot_json(const std::string& kv_stats_json) co
         });
     }
 
+    json tasks = json::object();
+    for (const auto& [key, task] : by_task_) {
+        tasks[key] = {{"requests", task.requests}, {"prompt_tokens", task.prompt},
+                      {"cached_tokens", task.cached},
+                      {"cache_hit_pct", task.prompt ? round2(100. * task.cached / task.prompt) : 0.}};
+    }
     json out = {
+        {"by_task", std::move(tasks)},
         {"requests_total", requests_total_},
         {"requests_aborted", requests_aborted_},
         {"requests", {
             {"total", requests_total_},
+            {"task_switches", task_switches_},
+            {"unique_tasks_seen", by_task_.size()},
             {"completed", requests_completed},
             {"aborted", requests_aborted_},
         }},
@@ -175,6 +192,9 @@ std::string MetricsCollector::snapshot_json(const std::string& kv_stats_json) co
             const uint64_t max_b = c.value("max_bytes", uint64_t{0});
             c["current_mib"] = round2(static_cast<double>(tot_b) / (1024.0 * 1024.0));
             c["max_mib"] = max_b > 0 ? json(round2(static_cast<double>(max_b) / (1024.0 * 1024.0))) : json(0.0);
+            c["stored_entries_total"] = stored_entries_;
+            c["evicted_entries_total"] = evicted_entries_;
+            c["current_entries"] = c.value("total_entries", uint64_t{0});
             out["cache"] = std::move(c);
         } catch (...) {
         }

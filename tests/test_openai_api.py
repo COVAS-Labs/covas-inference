@@ -5,12 +5,10 @@ from pathlib import Path
 
 import httpx
 import pytest
-from covas_inference import _native
+from covas_inference import InferenceEngine
 from covas_inference.api import create_app
 from covas_inference.cli import _build_parser, _settings_from_args
 from covas_inference.config import ServerSettings
-from covas_inference.engine import InferenceEngine
-from covas_inference.kv import CachePruningConfig, ReRopeKvCacheManager
 from covas_inference.prompt import hash_message
 
 from tests.helpers.tiny_gguf import write_tiny_llama_gguf
@@ -19,12 +17,18 @@ from tests.helpers.tiny_gguf import write_tiny_llama_gguf
 @pytest.fixture()
 def loaded_engine(tmp_path: Path) -> InferenceEngine:
     gguf_path = write_tiny_llama_gguf(tmp_path / "tiny-chat.gguf")
-    model = _native.Model.load(_native.ModelConfig(model_path=str(gguf_path), n_gpu_layers=-1))
-    ctx = _native.Context(
-        model,
-        _native.ContextConfig(n_ctx=256, n_batch=64, n_ubatch=32, n_seq_max=4),
+    engine = InferenceEngine.from_settings(
+        ServerSettings(
+            model_path=str(gguf_path),
+            model_alias="tiny-test",
+            n_ctx=256,
+            n_batch=64,
+            n_ubatch=32,
+            n_seq_max=4,
+            kv_cache_mode="prefix",
+            kv_cache_max_entries=0,
+        )
     )
-    engine = InferenceEngine(model=model, ctx=ctx, model_id="tiny-test")
     try:
         yield engine
     finally:
@@ -77,6 +81,8 @@ async def test_openai_chat_and_kv_prefix_reuse(loaded_engine: InferenceEngine) -
                 ],
                 "temperature": 0.0,
                 "max_tokens": 6,
+                "logprobs": True,
+                "top_logprobs": 3,
             },
         )
         assert r1.status_code == 200
@@ -86,6 +92,8 @@ async def test_openai_chat_and_kv_prefix_reuse(loaded_engine: InferenceEngine) -
         assert len(d1["choices"][0]["message"]["content"]) > 0
         assert d1["usage"]["prompt_tokens"] > 0
         assert d1["usage"]["completion_tokens"] == 6
+        assert len(d1["choices"][0]["logprobs"]["content"]) == 6
+        assert d1["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
         assert d1["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
 
         # Turn 2: reuse system + turn 1 prefix
@@ -131,6 +139,8 @@ async def test_openai_streaming_and_completions(loaded_engine: InferenceEngine) 
                 "messages": [{"role": "user", "content": "stream test"}],
                 "temperature": 0.0,
                 "max_tokens": 5,
+                "logprobs": True,
+                "top_logprobs": 2,
                 "stream": True,
                 "stream_options": {"include_usage": True},
             },
@@ -146,6 +156,12 @@ async def test_openai_streaming_and_completions(loaded_engine: InferenceEngine) 
         assert parsed[0]["choices"][0]["delta"]["role"] == "assistant"
         assert parsed[-1]["choices"] == []
         assert parsed[-1]["usage"]["completion_tokens"] == 5
+        assert (
+            sum(
+                len((e["choices"][0].get("logprobs") or {}).get("content", [])) for e in parsed[:-1]
+            )
+            == 5
+        )
         assert parsed[-1]["covas_cache"]["mode"] == "prefix"
         assert parsed[-1]["timings"]["total_ms"] >= parsed[-1]["timings"]["ttft_ms"] > 0.0
 
@@ -175,6 +191,7 @@ async def test_openai_streaming_and_completions(loaded_engine: InferenceEngine) 
             json={
                 "model": "tiny-test",
                 "prompt": "raw completion stream",
+                "logprobs": 2,
                 "temperature": 0.0,
                 "max_tokens": 4,
                 "stream": True,
@@ -187,6 +204,12 @@ async def test_openai_streaming_and_completions(loaded_engine: InferenceEngine) 
                 if line.startswith("data: ")
             ]
         assert cevents[-1] == "[DONE]"
+        assert (
+            sum(
+                len(json.loads(event)["choices"][0]["logprobs"]["tokens"]) for event in cevents[:-2]
+            )
+            == 4
+        )
         finish_chunk = json.loads(cevents[-2])
         assert finish_chunk["choices"][0]["finish_reason"] is not None
         assert finish_chunk["covas_cache"]["mode"] == "prefix"
@@ -205,13 +228,19 @@ async def test_openai_streaming_and_completions(loaded_engine: InferenceEngine) 
 
 async def test_openai_rerope_kv_cache_end_to_end(tmp_path: Path) -> None:
     gguf_path = write_tiny_llama_gguf(tmp_path / "tiny-rerope.gguf")
-    model = _native.Model.load(_native.ModelConfig(model_path=str(gguf_path), n_gpu_layers=-1))
-    ctx = _native.Context(
-        model,
-        _native.ContextConfig(n_ctx=256, n_batch=64, n_ubatch=32, n_seq_max=4, kv_unified=True),
+    engine = InferenceEngine.from_settings(
+        ServerSettings(
+            model_path=str(gguf_path),
+            model_alias="tiny-rerope",
+            n_ctx=256,
+            n_batch=64,
+            n_ubatch=32,
+            n_seq_max=4,
+            kv_cache_mode="rerope",
+            kv_cache_max_entries=0,
+        )
     )
-    engine = InferenceEngine(model=model, ctx=ctx, model_id="tiny-rerope")
-    assert isinstance(engine.kv_manager, ReRopeKvCacheManager)
+    assert (await engine.kv_status())["mode"] == "rerope"
 
     app = create_app(engine=engine)
     try:
@@ -322,10 +351,10 @@ async def test_openai_rerope_kv_cache_end_to_end(tmp_path: Path) -> None:
             assert status["mode"] == "rerope"
             assert status["task_count"] == 1
             task_hash = hash_message(sys_msg["role"], sys_msg["content"])
-            entries = {e["msg_hash"]: e for e in status["tasks"][task_hash]["entries"]}
+            entries = {e["msg_hash"]: e for e in status["blocks"] if e["task_hash"] == task_hash}
             assert len(entries) == 3
-            assert entries[task_hash]["reuse_count"] == 2
-            assert entries[hash_message(user_old["role"], user_old["content"])]["reuse_count"] == 2
+            assert entries[c1["segments"][0]["msg_hash"]]["reuse_count"] == 2
+            assert entries[c1["segments"][1]["msg_hash"]]["reuse_count"] == 2
 
             cleared = (await client.post("/v1/kv/clear", json={"task_hash": task_hash})).json()
             assert cleared["task_count"] == 0
@@ -335,25 +364,18 @@ async def test_openai_rerope_kv_cache_end_to_end(tmp_path: Path) -> None:
 
 async def test_openai_rerope_timestamps_pressure_and_prune_endpoint(tmp_path: Path) -> None:
     gguf_path = write_tiny_llama_gguf(tmp_path / "tiny-rerope-prune.gguf")
-    model = _native.Model.load(_native.ModelConfig(model_path=str(gguf_path), n_gpu_layers=-1))
-    ctx = _native.Context(
-        model,
-        _native.ContextConfig(n_ctx=256, n_batch=64, n_ubatch=32, n_seq_max=4, kv_unified=True),
+    engine = InferenceEngine.from_settings(
+        ServerSettings(
+            model_path=str(gguf_path),
+            model_alias="tiny-rerope-prune",
+            n_ctx=256,
+            n_batch=64,
+            n_ubatch=32,
+            n_seq_max=4,
+            kv_cache_mode="rerope",
+            kv_cache_max_entries=4,
+        )
     )
-
-    now = [1_000.0, 10.0]
-
-    def adv(sec: float) -> None:
-        now[0] += sec
-        now[1] += sec
-
-    kv_mgr = ReRopeKvCacheManager(
-        ctx,
-        pruning=CachePruningConfig(max_entries=4, target_ratio=0.75, pin_task_root=True),
-        wall_clock=lambda: now[0],
-        monotonic_clock=lambda: now[1],
-    )
-    engine = InferenceEngine(model=model, ctx=ctx, model_id="tiny-rerope-prune", kv_manager=kv_mgr)
     app = create_app(engine=engine)
     try:
         async with httpx.AsyncClient(
@@ -381,10 +403,10 @@ async def test_openai_rerope_timestamps_pressure_and_prune_endpoint(tmp_path: Pa
             assert d1["covas_cache"]["cache_pressure"] == pytest.approx(0.5)
             assert d1["covas_cache"]["evicted_entries"] == 0
             assert d1["timings"]["cache_prune_ms"] == 0.0
-            assert d1["covas_cache"]["segments"][0]["first_inserted_at"] == 1_000.0
-            assert d1["covas_cache"]["segments"][1]["first_inserted_at"] == 1_000.0
+            inserted = d1["covas_cache"]["segments"][0]["first_inserted_at"]
+            assert inserted > 0
+            assert d1["covas_cache"]["segments"][1]["first_inserted_at"] == inserted
 
-            adv(10.0)
             r2 = await client.post(
                 "/v1/chat/completions",
                 json={
@@ -397,12 +419,11 @@ async def test_openai_rerope_timestamps_pressure_and_prune_endpoint(tmp_path: Pa
             assert r2.status_code == 200
             d2 = r2.json()
             assert d2["covas_cache"]["segments"][1]["status"] == "hit"
-            assert d2["covas_cache"]["segments"][1]["first_inserted_at"] == 1_000.0
-            assert d2["covas_cache"]["segments"][1]["last_used_at"] == 1_010.0
-            assert d2["covas_cache"]["segments"][2]["first_inserted_at"] == 1_010.0
+            assert d2["covas_cache"]["segments"][1]["first_inserted_at"] == inserted
+            assert d2["covas_cache"]["segments"][1]["last_used_at"] >= inserted
+            assert d2["covas_cache"]["segments"][2]["first_inserted_at"] >= inserted
 
             # Push past max_entries=4 to trigger size-pressure pruning automatically
-            adv(10.0)
             await client.post(
                 "/v1/chat/completions",
                 json={
@@ -412,7 +433,6 @@ async def test_openai_rerope_timestamps_pressure_and_prune_endpoint(tmp_path: Pa
                     "max_tokens": 3,
                 },
             )
-            adv(10.0)
             r4 = await client.post(
                 "/v1/chat/completions",
                 json={
@@ -432,9 +452,11 @@ async def test_openai_rerope_timestamps_pressure_and_prune_endpoint(tmp_path: Pa
             assert status["total_evicted_entries"] >= 1
             assert status["max_entries"] == 4
             task_hash = hash_message(sys_msg["role"], sys_msg["content"])
-            task_entries = {e["msg_hash"]: e for e in status["tasks"][task_hash]["entries"]}
-            assert task_entries[task_hash]["pinned"] is False
-            assert "retention_score" in task_entries[task_hash]
+            task_entries = {
+                e["msg_hash"]: e for e in status["blocks"] if e["task_hash"] == task_hash
+            }
+            assert task_entries[d1["covas_cache"]["segments"][0]["msg_hash"]]["pinned"] is False
+            assert "retention_score" in task_entries[d1["covas_cache"]["segments"][0]["msg_hash"]]
 
             bad = await client.post("/v1/kv/prune", json={"max_entries": -1})
             assert bad.status_code == 422
@@ -475,22 +497,18 @@ def test_cli_pruning_flags_preserve_env_and_convert_mb(monkeypatch: pytest.Monke
 
 async def test_openai_metrics_endpoint_and_reset(tmp_path: Path) -> None:
     gguf_path = write_tiny_llama_gguf(tmp_path / "tiny-metrics.gguf", n_ctx=256)
-    model = _native.Model.load(_native.ModelConfig(model_path=str(gguf_path), n_gpu_layers=-1))
-    ctx = _native.Context(
-        model,
-        _native.ContextConfig(
+    engine = InferenceEngine.from_settings(
+        ServerSettings(
+            model_path=str(gguf_path),
+            model_alias="tiny-metrics",
             n_ctx=256,
-            n_batch=128,
-            n_ubatch=64,
+            n_batch=64,
+            n_ubatch=32,
             n_seq_max=4,
-            kv_unified=True,
-        ),
+            kv_cache_mode="rerope",
+            kv_cache_max_entries=4,
+        )
     )
-    kv = ReRopeKvCacheManager(
-        ctx,
-        pruning=CachePruningConfig(max_entries=4, target_ratio=1.0, pin_task_root=True),
-    )
-    engine = InferenceEngine(model=model, ctx=ctx, model_id="tiny-metrics", kv_manager=kv)
     app = create_app(engine=engine)
 
     try:
@@ -593,19 +611,18 @@ async def test_openai_logs_and_metrics_sse_streams(tmp_path: Path) -> None:
     from collections.abc import Callable
 
     gguf_path = write_tiny_llama_gguf(tmp_path / "tiny-sse.gguf", n_ctx=256)
-    model = _native.Model.load(_native.ModelConfig(model_path=str(gguf_path), n_gpu_layers=-1))
-    ctx = _native.Context(
-        model,
-        _native.ContextConfig(
+    engine = InferenceEngine.from_settings(
+        ServerSettings(
+            model_path=str(gguf_path),
+            model_alias="tiny-sse",
             n_ctx=256,
-            n_batch=32,
-            n_ubatch=16,
+            n_batch=64,
+            n_ubatch=32,
             n_seq_max=4,
-            kv_unified=True,
-        ),
+            kv_cache_mode="rerope",
+            kv_cache_max_entries=0,
+        )
     )
-    kv = ReRopeKvCacheManager(ctx)
-    engine = InferenceEngine(model=model, ctx=ctx, model_id="tiny-sse", kv_manager=kv)
     app = create_app(engine=engine)
 
     try:

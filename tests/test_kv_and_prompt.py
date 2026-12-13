@@ -44,7 +44,7 @@ def test_default_prompt_pipeline_segmentation(
     assert reconstructed == compiled.tokens
 
     raw = pipeline.compile_text("hello raw", add_special=True)
-    assert raw.metadata["mode"] == "completion"
+    assert raw.mode == "text"
     assert len(raw.tokens) > 0
 
 
@@ -73,56 +73,40 @@ def test_prefix_kv_cache_manager_lifecycle(
     pipeline = DefaultPromptPipeline(model)
     kv = PrefixKvCacheManager(ctx)
 
-    # 1. Cold start: 0 cached tokens
-    p1 = pipeline.compile_text("abcdefg", add_special=True)
-    plan1 = kv.prepare(p1, seq_id=0, use_cache=True)
-    assert plan1.matched_prefix_tokens == 0
-    assert plan1.start_pos == 0
-    assert plan1.tokens_to_decode == p1.tokens
-    assert ctx.decode_tokens(plan1.tokens_to_decode, plan1.start_pos, seq_id=0) == 0
-    kv.commit_tokens(0, plan1.tokens_to_decode)
-
-    # 2. Extended prompt with shared prefix: reuses all of p1
-    p2 = pipeline.compile_text("abcdefghijk", add_special=True)
-    plan2 = kv.prepare(p2, seq_id=0, use_cache=True)
-    assert plan2.matched_prefix_tokens == len(p1.tokens)
-    assert plan2.start_pos == len(p1.tokens)
-    assert plan2.tokens_to_decode == p2.tokens[len(p1.tokens) :]
-    assert ctx.decode_tokens(plan2.tokens_to_decode, plan2.start_pos, seq_id=0) == 0
-    kv.commit_tokens(0, plan2.tokens_to_decode)
-
-    # 3. Exact 100% repeat: must back off by 1 token so logits are recalculated
-    plan3 = kv.prepare(p2, seq_id=0, use_cache=True)
-    assert plan3.matched_prefix_tokens == len(p2.tokens) - 1
-    assert len(plan3.tokens_to_decode) == 1
-    assert ctx.decode_tokens(plan3.tokens_to_decode, plan3.start_pos, seq_id=0) == 0
-    kv.commit_tokens(0, plan3.tokens_to_decode)
-
-    # 4. Diverging suffix: trims tail back to common prefix
-    p3 = pipeline.compile_text("abcdXYZ", add_special=True)
-    plan4 = kv.prepare(p3, seq_id=0, use_cache=True)
-    assert plan4.matched_prefix_tokens < len(p1.tokens)
-    assert plan4.evicted_tokens > 0
-    assert ctx.decode_tokens(plan4.tokens_to_decode, plan4.start_pos, seq_id=0) == 0
-    kv.commit_tokens(0, plan4.tokens_to_decode)
+    p1 = pipeline.compile_text("abcdefg")
+    p2 = pipeline.compile_text("abcdefghijk")
+    p3 = pipeline.compile_text("abcdXYZ")
+    for prompt, expected in [
+        (p1, 0),
+        (p2, len(p1.tokens)),
+        (p2, len(p2.tokens) - 1),
+        (p3, len(pipeline.compile_text("abcd").tokens)),
+    ]:
+        result = kv.prefill(prompt)
+        assert result.cached_tokens == expected
+        assert result.decoded_tokens == len(prompt.tokens) - expected
+        assert ctx.get_logits(-1)
+        kv.finalize_request(result)
 
     # 5. Copy seq 0 -> seq 1
-    kv.copy_seq(0, 1)
+    ctx.kv_seq_cp(0, 1)
     assert ctx.kv_seq_bounds(1).pos_max == len(p3.tokens) - 1
 
     # 6. Sliding window shift on seq 1
     if ctx.memory_can_shift():
-        kv.shift_window(1, keep_prefix=1, discard_count=2)
+        ctx.kv_seq_rm(1, 1, 3)
+        ctx.kv_seq_add(1, 3, -1, -2)
+        ctx.kv_update(False)
         assert ctx.kv_seq_bounds(1).pos_max == len(p3.tokens) - 3
 
     # 7. Snapshot & restore RAM + file
-    snap = kv.snapshot_seq(0)
-    kv.restore_seq(2, snap, p3.tokens)
+    snap = ctx.state_seq_get_bytes(0)
+    ctx.state_seq_set_bytes(2, snap)
     assert ctx.kv_seq_bounds(2).pos_max == len(p3.tokens) - 1
 
     state_file = tmp_path / "kv_slot0.bin"
-    assert kv.save_seq_file(str(state_file), 0) > 0
-    restored_tokens = kv.load_seq_file(str(state_file), 3)
+    assert ctx.state_seq_save_file(str(state_file), 0, p3.tokens) > 0
+    restored_tokens = ctx.state_seq_load_file(str(state_file), 3)
     assert restored_tokens == p3.tokens
 
     st = kv.stats()

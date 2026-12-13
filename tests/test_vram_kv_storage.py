@@ -2,8 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from covas_inference import _native
-from covas_inference.api.app import _build_engine_from_settings
+from covas_inference import InferenceEngine, _native
 from covas_inference.cli import _build_parser, _settings_from_args
 from covas_inference.config import ServerSettings
 from covas_inference.kv import PrefixKvCacheManager, ReRopeKvCacheManager
@@ -64,16 +63,8 @@ def test_rerope_vram_storage_mixed_migration_and_exact_logits(tmp_path: Path) ->
     assert _max_abs_diff(logits_vram, logits_cold) < 5e-2
 
     # Mixed-tier test: demote msg_b to host RAM while keeping sys_msg in VRAM!
-    task = next(iter(kv._tasks.values()))
-    entries = list(task.entries.values())
-    target_entry = next(e for e in entries if e.base_pos > 0)
-    assert target_entry.storage == "vram"
-    assert target_entry.vram_bytes > 0
-
-    assert target_entry.move_to_ram() is True
-    assert target_entry.storage == "ram"
-    assert target_entry.vram_bytes == 0
-    assert target_entry.ram_bytes > 0
+    target = p2.segments[2].content_hash
+    assert kv.move_block(p2.task_hash, target, "ram")
 
     st_mixed = kv.stats()
     storages = {b["storage"] for b in st_mixed["blocks"]}
@@ -88,9 +79,8 @@ def test_rerope_vram_storage_mixed_migration_and_exact_logits(tmp_path: Path) ->
     assert _max_abs_diff(logits_mixed, logits_vram) < 1e-4
 
     # Promote the demoted chunk back to VRAM without needing a staging slot!
-    assert target_entry.move_to_vram() is True
-    assert target_entry.storage == "vram"
-    assert target_entry.vram_bytes > 0
+    assert kv.move_block(p2.task_hash, target, "vram")
+    assert all(b["storage"] == "vram" for b in kv.stats()["blocks"])
 
     r4 = kv.prefill(p2, seq_id=0, use_cache=True)
     logits_repromoted = ctx.get_logits(-1)
@@ -122,12 +112,11 @@ def test_rerope_ram_chunk_promotion_to_vram(tmp_path: Path) -> None:
     logits_orig = ctx.get_logits(-1)
     kv.finalize_request(r1)
 
-    task = next(iter(kv._tasks.values()))
-    for entry in task.entries.values():
-        assert entry.storage == "ram"
-        assert entry.move_to_vram(ctx, staging_seq_id=1) is True
-        assert entry.storage == "vram"
-        assert entry.vram_bytes > 0
+    for entry in kv.stats()["blocks"]:
+        assert entry["storage"] == "ram"
+        assert kv.move_block(entry["task_hash"], entry["msg_hash"], "vram", staging_seq_id=1)
+    assert kv.stats()["vram_bytes"] > 0
+    assert all(b["storage"] == "vram" for b in kv.stats()["blocks"])
 
     r2 = kv.prefill(p1, seq_id=0, use_cache=True)
     logits_vram = ctx.get_logits(-1)
@@ -170,7 +159,7 @@ def test_prefix_vram_checkpoints_and_snapshots_exact_logits(tmp_path: Path) -> N
     st1 = kv.stats()
     assert st1["storage"] == "vram"
     assert st1["vram_bytes"] > 0
-    assert all(b["storage"] == "vram" for b in st1["blocks"])
+    assert all(b["storage"] == "vram" for b in st1["snapshots"])
 
     # Overwrite slot 0 with SRV mode
     p_s1 = pipeline.compile_chat(
@@ -196,17 +185,16 @@ def test_prefix_vram_checkpoints_and_snapshots_exact_logits(tmp_path: Path) -> N
     assert _max_abs_diff(logits_vram, logits_cold) < 5e-3
 
     # Test snapshot demotion RAM -> VRAM
-    snap = next(iter(kv._snapshots.values()))
-    assert snap.storage == "vram"
-    assert snap.move_to_ram() is True
-    assert snap.storage == "ram"
-    assert snap.move_to_vram() is True
-    assert snap.storage == "vram"
+    key = kv.stats()["snapshots"][0]["prefix_hash"]
+    assert kv.move_snapshot(key, "ram")
+    assert any(b["storage"] == "ram" for b in kv.stats()["snapshots"])
+    assert kv.move_snapshot(key, "vram")
+    assert all(b["storage"] == "vram" for b in kv.stats()["snapshots"])
     kv.clear()
     assert kv.stats()["vram_bytes"] == 0
 
 
-def test_cli_and_settings_kv_cache_storage(tmp_path: Path) -> None:
+async def test_cli_and_settings_kv_cache_storage(tmp_path: Path) -> None:
     gguf_path = write_tiny_llama_gguf(tmp_path / "tiny_cli_vram.gguf")
     parser = _build_parser()
     args = parser.parse_args(
@@ -215,7 +203,7 @@ def test_cli_and_settings_kv_cache_storage(tmp_path: Path) -> None:
     settings = _settings_from_args(args)
     assert settings.kv_cache_storage == "vram"
 
-    engine = _build_engine_from_settings(
+    engine = InferenceEngine.from_settings(
         ServerSettings(
             model_path=str(gguf_path),
             n_ctx=256,
@@ -227,6 +215,6 @@ def test_cli_and_settings_kv_cache_storage(tmp_path: Path) -> None:
         )
     )
     try:
-        assert engine.kv_manager.stats()["storage"] == "vram"
+        assert (await engine.kv_status())["storage"] == "vram"
     finally:
         engine.close()

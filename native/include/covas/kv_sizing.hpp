@@ -78,6 +78,16 @@ COVAS_API KvCacheSizingRecommendation recommend_kv_cache_bytes(
     const KvMemoryProfile* precomputed_profile = nullptr
 );
 
+COVAS_API KvCacheSizingRecommendation size_kv_cache(
+    const KvMemoryProfile& profile,
+    const std::string& storage,
+    double target_ctx_multiplier,
+    int32_t expected_active_tasks,
+    int32_t checkpoints_per_task,
+    std::optional<uint64_t> available_ram_bytes = {},
+    std::optional<uint64_t> free_vram_bytes = {}
+);
+
 COVAS_API std::string kv_memory_profile_to_json(
     const KvMemoryProfile& profile,
     const std::string& filename = ""

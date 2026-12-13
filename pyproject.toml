@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "covas-inference"
 version = "0.3.6"
-description = "Custom llama.cpp native inference engine with pluggable prompt/KV management and OpenAI FastAPI frontend"
+description = "Native llama.cpp inference engine with prompt caching and an OpenAI-compatible FastAPI frontend"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

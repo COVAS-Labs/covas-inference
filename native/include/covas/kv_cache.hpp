@@ -46,6 +46,8 @@ struct SegmentCacheEvent {
     uint64_t kv_bytes = 0;
     double restore_ms = 0.0;
     bool stored = false;
+    double first_inserted_at = 0;
+    double last_used_at = 0;
 };
 
 struct NewSegmentRef {
@@ -83,6 +85,12 @@ struct PrefillResult {
 };
 
 struct FinalizeResult {
+    struct StoredBlock {
+        uint64_t bytes;
+        double first_inserted_at;
+        double last_used_at;
+    };
+    std::unordered_map<std::string, StoredBlock> stored_blocks;
     int32_t stored_entries = 0;
     uint64_t stored_bytes = 0;
     int32_t task_entry_count = 0;
@@ -164,6 +172,7 @@ struct CacheUsage {
 class COVAS_API ChunkKvCacheManager : public IKvCacheManager {
 public:
     ~ChunkKvCacheManager() override;
+    bool move_block(const std::string& task_hash, const std::string& msg_hash, const std::string& storage, int32_t staging_seq_id = -1);
     void commit_tokens(int32_t seq_id, const std::vector<int32_t>& new_tokens) override;
 
     FinalizeResult finalize_request(
@@ -313,6 +322,7 @@ public:
         bool enable_prefix_snapshots = true
     );
     ~PrefixKvCacheManager() override;
+    bool move_snapshot(const std::string& prefix_hash, const std::string& storage, int32_t staging_seq_id = -1);
 
     std::string mode_name() const override { return "prefix"; }
 

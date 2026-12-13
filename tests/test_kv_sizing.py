@@ -2,8 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from covas_inference import _native
-from covas_inference.api.app import _build_engine_from_settings
+from covas_inference import InferenceEngine, _native
 from covas_inference.config import ServerSettings
 from covas_inference.kv import (
     KvMemoryProfile,
@@ -17,7 +16,7 @@ _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
 
 
-def test_probe_kv_memory_profile_and_auto_sizing_on_tiny_model(tmp_path: Path) -> None:
+async def test_probe_kv_memory_profile_and_auto_sizing_on_tiny_model(tmp_path: Path) -> None:
     gguf_path = write_tiny_llama_gguf(tmp_path / "tiny_sizing.gguf")
     model = _native.Model.load(_native.ModelConfig(model_path=str(gguf_path), n_gpu_layers=-1))
     ctx = _native.Context(
@@ -45,7 +44,7 @@ def test_probe_kv_memory_profile_and_auto_sizing_on_tiny_model(tmp_path: Path) -
     assert rec.target_tokens == int(512 * 2.0)
 
     # ServerSettings default (kv_cache_max_bytes=None) triggers auto-sizing
-    engine = _build_engine_from_settings(
+    engine = InferenceEngine.from_settings(
         ServerSettings(
             model_path=str(gguf_path),
             n_ctx=512,
@@ -55,12 +54,12 @@ def test_probe_kv_memory_profile_and_auto_sizing_on_tiny_model(tmp_path: Path) -
         )
     )
     try:
-        assert engine.kv_manager.stats()["max_bytes"] >= 64 * _MIB
+        assert (await engine.kv_status())["max_bytes"] >= 64 * _MIB
     finally:
         engine.close()
 
     # Explicit kv_cache_max_bytes=0 preserves unlimited mode
-    engine_unlim = _build_engine_from_settings(
+    engine_unlim = InferenceEngine.from_settings(
         ServerSettings(
             model_path=str(gguf_path),
             n_ctx=512,
@@ -71,7 +70,7 @@ def test_probe_kv_memory_profile_and_auto_sizing_on_tiny_model(tmp_path: Path) -
         )
     )
     try:
-        assert engine_unlim.kv_manager.stats()["max_bytes"] == 0
+        assert (await engine_unlim.kv_status())["max_bytes"] == 0
     finally:
         engine_unlim.close()
 

@@ -1,4 +1,6 @@
+from collections.abc import Mapping, Sequence
 from enum import IntEnum
+from typing import Any
 
 STATE_SEQ_FLAG_NONE: int
 STATE_SEQ_FLAG_PARTIAL_ONLY: int
@@ -498,7 +500,378 @@ class CancelToken:
     @property
     def is_cancelled(self) -> bool: ...
 
+def task_message_hash(role: str, content: str) -> str: ...
+
+class PromptSegment:
+    def __init__(
+        self,
+        name: str,
+        role: str,
+        text: str,
+        tokens: Sequence[int],
+        content_hash: str = "",
+        cacheable: bool = True,
+        pinned: bool = False,
+    ) -> None: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def role(self) -> str: ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def tokens(self) -> list[int]: ...
+    @property
+    def content_hash(self) -> str: ...
+    @property
+    def cacheable(self) -> bool: ...
+    @property
+    def pinned(self) -> bool: ...
+
+class CompiledPrompt:
+    def __init__(
+        self,
+        formatted_text: str,
+        tokens: Sequence[int],
+        task_hash: str = "",
+        segments: Sequence[PromptSegment] = ...,
+    ) -> None: ...
+    @property
+    def formatted_text(self) -> str: ...
+    @property
+    def tokens(self) -> list[int]: ...
+    @property
+    def task_hash(self) -> str: ...
+    @property
+    def segments(self) -> list[PromptSegment]: ...
+    @property
+    def chat_session(self) -> ChatSession | None: ...
+    @property
+    def mode(self) -> str: ...
+    @property
+    def template_name(self) -> str: ...
+    @property
+    def format_name(self) -> str: ...
+    @property
+    def supports_thinking(self) -> bool: ...
+
+class PromptPipeline:
+    def __init__(self, model: Model, default_chat_template: str = "") -> None: ...
+    def compile_chat(self, config: ChatSessionConfig) -> CompiledPrompt: ...
+    def compile_text(self, prompt: str, add_special: bool = True) -> CompiledPrompt: ...
+
+def chat_config_from_json(arg: str, /) -> ChatSessionConfig: ...
+
+class CachePruningConfig:
+    def __init__(
+        self,
+        max_bytes: int = 0,
+        max_entries: int = 0,
+        target_ratio: float = 0.95,
+        recency_weight: float = 1.0,
+        frequency_weight: float = 0.5,
+        recency_half_life_seconds: float = 300.0,
+        recency_half_life_requests: int = 32,
+        min_age_seconds: float = 0.0,
+        pin_task_root: bool = False,
+    ) -> None: ...
+    @property
+    def max_bytes(self) -> int: ...
+    @property
+    def max_entries(self) -> int: ...
+    @property
+    def target_ratio(self) -> float: ...
+    @property
+    def recency_weight(self) -> float: ...
+    @property
+    def frequency_weight(self) -> float: ...
+    @property
+    def recency_half_life_seconds(self) -> float: ...
+    @property
+    def recency_half_life_requests(self) -> int: ...
+
+class SegmentCacheEvent:
+    @property
+    def index(self) -> int: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def role(self) -> str: ...
+    @property
+    def msg_hash(self) -> str: ...
+    @property
+    def start_pos(self) -> int: ...
+    @property
+    def end_pos(self) -> int: ...
+    @property
+    def n_tokens(self) -> int: ...
+    @property
+    def status(self) -> str: ...
+    @property
+    def rerope_shift(self) -> int: ...
+    @property
+    def cached_base_pos(self) -> int | None: ...
+    @property
+    def reuse_count(self) -> int: ...
+    @property
+    def kv_bytes(self) -> int: ...
+    @property
+    def restore_ms(self) -> float: ...
+    @property
+    def first_inserted_at(self) -> float: ...
+    @property
+    def last_used_at(self) -> float: ...
+
+class PrefillResult:
+    @property
+    def seq_id(self) -> int: ...
+    @property
+    def prompt_tokens(self) -> int: ...
+    @property
+    def cached_tokens(self) -> int: ...
+    @property
+    def decoded_tokens(self) -> int: ...
+    @property
+    def task_hash(self) -> str: ...
+    @property
+    def mode(self) -> str: ...
+    @property
+    def cache_enabled(self) -> bool: ...
+    @property
+    def cache_hits(self) -> int: ...
+    @property
+    def cache_misses(self) -> int: ...
+    @property
+    def aborted(self) -> bool: ...
+    @property
+    def segments(self) -> list[SegmentCacheEvent]: ...
+    @property
+    def prefill_total_ms(self) -> float: ...
+    @property
+    def prefill_decode_ms(self) -> float: ...
+    @property
+    def cache_restore_ms(self) -> float: ...
+    @property
+    def cache_rerope_ms(self) -> float: ...
+
+class FinalizeResult:
+    @property
+    def stored_entries(self) -> int: ...
+    @property
+    def stored_bytes(self) -> int: ...
+    @property
+    def task_entry_count(self) -> int: ...
+    @property
+    def task_total_bytes(self) -> int: ...
+    @property
+    def evicted_entries(self) -> int: ...
+    @property
+    def evicted_bytes(self) -> int: ...
+    @property
+    def cache_total_entries(self) -> int: ...
+    @property
+    def cache_total_bytes(self) -> int: ...
+    @property
+    def cache_pressure(self) -> float: ...
+    @property
+    def cache_store_ms(self) -> float: ...
+    @property
+    def cache_serialize_ms(self) -> float: ...
+    @property
+    def cache_prune_ms(self) -> float: ...
+
+class PruneResult:
+    @property
+    def evicted_entries(self) -> int: ...
+    @property
+    def evicted_bytes(self) -> int: ...
+    @property
+    def evicted_ids(self) -> list[str]: ...
+    @property
+    def evicted_hashes(self) -> list[str]: ...
+    @property
+    def remaining_entries(self) -> int: ...
+    @property
+    def remaining_bytes(self) -> int: ...
+    @property
+    def pressure_before(self) -> float: ...
+    @property
+    def pressure_after(self) -> float: ...
+    @property
+    def prune_ms(self) -> float: ...
+
+class KvCacheManager:
+    def prefill(
+        self, prompt: CompiledPrompt, seq_id: int = 0, use_cache: bool = True
+    ) -> PrefillResult: ...
+    def finalize_request(self, arg: PrefillResult, /) -> FinalizeResult: ...
+    def commit_tokens(self, seq_id: int, new_tokens: Sequence[int]) -> None: ...
+    def clear(self, seq_id: int | None = None, task_hash: str = "") -> None: ...
+    def prune(
+        self,
+        target_bytes: int | None = None,
+        max_entries: int | None = None,
+        task_hash: str = "",
+        include_pinned: bool = False,
+    ) -> PruneResult: ...
+    def stats(self) -> dict[str, Any]: ...
+
+class ChunkKvCacheManager(KvCacheManager):
+    def move_block(
+        self, task_hash: str, msg_hash: str, storage: str, staging_seq_id: int = -1
+    ) -> bool: ...
+
+class ReRopeKvCacheManager(ChunkKvCacheManager):
+    def __init__(
+        self,
+        ctx: Context,
+        pruning: CachePruningConfig = ...,
+        max_tokens_per_chunk: int = 256,
+        storage: str = "ram",
+    ) -> None: ...
+
+class HybridReRopeKvCacheManager(ChunkKvCacheManager):
+    def __init__(
+        self,
+        ctx: Context,
+        pruning: CachePruningConfig = ...,
+        max_tokens_per_chunk: int = 256,
+        storage: str = "ram",
+        replay_window: int | None = None,
+        probe_curve: Mapping[int, float] = ...,
+        decay_threshold: float = 0.2,
+        max_recr_checkpoints_per_task: int = 8,
+    ) -> None: ...
+    @property
+    def replay_window(self) -> int: ...
+
+class PrefixKvCacheManager(KvCacheManager):
+    def __init__(
+        self,
+        ctx: Context,
+        pruning: CachePruningConfig = ...,
+        storage: str = "ram",
+        enable_checkpoints: bool = True,
+        max_slot_checkpoints: int = 8,
+        enable_prefix_snapshots: bool = True,
+    ) -> None: ...
+    def move_snapshot(self, prefix_hash: str, storage: str, staging_seq_id: int = -1) -> bool: ...
+
+class KvMemoryProfile:
+    def __init__(
+        self,
+        attn_bytes_per_token: float = 0.0,
+        recr_checkpoint_bytes: int = 0,
+        n_ctx: int = 4096,
+        is_hybrid: bool = False,
+        is_recurrent: bool = False,
+        n_swa: int = 0,
+        swa_full: bool = True,
+    ) -> None: ...
+    def to_dict(self) -> dict[str, Any]: ...
+    @staticmethod
+    def from_dict(data: dict, n_ctx: int = 16384) -> KvMemoryProfile: ...
+
+    attn_bytes_per_token: float
+
+    recr_checkpoint_bytes: int
+
+    n_ctx: int
+
+    is_hybrid: bool
+
+    is_recurrent: bool
+
+    n_swa: int
+
+    swa_full: bool
+
+    replay_window: int | None
+
+    decay_curve: dict[int, float]
+
+    architecture: str
+
+    description: str
+
+    n_params: int
+
+    n_params_active: int
+
+    weights_bytes: int
+
+    active_weights_bytes: int
+
+    flops_per_token: int
+
+    n_layer: int
+
+    n_embd: int
+
+    n_head: int
+
+    n_head_kv: int
+
+    n_ctx_train: int
+
+    expert_count: int
+
+    expert_used_count: int
+
+    type_k: str
+
+    type_v: str
+
+    memory_can_shift: bool
+
+    recommended_kv_mode: str
+
+    state_header_bytes: int
+
+class KvCacheSizingRecommendation:
+    @property
+    def recommended_bytes(self) -> int: ...
+    @property
+    def profile(self) -> KvMemoryProfile: ...
+    @property
+    def storage(self) -> str: ...
+    @property
+    def target_tokens(self) -> int: ...
+    @property
+    def attn_budget_bytes(self) -> int: ...
+    @property
+    def recr_budget_bytes(self) -> int: ...
+    @property
+    def cap_bytes(self) -> int: ...
+    @property
+    def capped(self) -> bool: ...
+    @property
+    def cap_reason(self) -> str: ...
+
+def probe_kv_memory_profile(
+    ctx: Context,
+    type_k: str = "q8_0",
+    type_v: str = "q8_0",
+    probe_decay: bool = False,
+    decay_threshold: float = 0.2,
+) -> KvMemoryProfile: ...
+def probe_recurrent_decay(
+    ctx: Context, distances: Sequence[int] = ..., decay_threshold: float = 0.2
+) -> tuple[int, dict[int, float]]: ...
+def recommend_kv_cache_bytes(
+    ctx: Context | None,
+    storage: str = "ram",
+    target_ctx_multiplier: float = 2.0,
+    expected_active_tasks: int = 3,
+    checkpoints_per_task: int = 8,
+    profile: KvMemoryProfile | None = None,
+    available_ram_bytes: int | None = None,
+    free_vram_bytes: int | None = None,
+) -> KvCacheSizingRecommendation: ...
+
 class NativeEngine:
+    @property
+    def model(self) -> Model: ...
     @staticmethod
     def from_json(config_json: str) -> NativeEngine: ...
     def chat_json(

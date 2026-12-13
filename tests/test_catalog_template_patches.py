@@ -166,7 +166,7 @@ def test_model_profiles_ministral_catalog_entry() -> None:
 
 @pytest.mark.parametrize("role", ["system", "user"])
 def test_native_task_identity_survives_tool_template_changes(tmp_path: Path, role: str) -> None:
-    from covas_inference.prompt.types import hash_message
+    from covas_inference.prompt import hash_message
 
     # The first rendered segment depends only on tools. A changed task must
     # still be isolated even when the entire rendered prompt is identical.

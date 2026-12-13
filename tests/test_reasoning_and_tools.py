@@ -4,14 +4,11 @@ import json
 from pathlib import Path
 
 import httpx
-from covas_inference import _native
+from covas_inference import InferenceEngine, _native
 from covas_inference.api import create_app
 from covas_inference.cli import _build_parser, _settings_from_args
 from covas_inference.config import ServerSettings
-from covas_inference.engine import InferenceEngine, ReasoningConfig
-from covas_inference.kv import ReRopeKvCacheManager
 from covas_inference.prompt import DefaultPromptPipeline
-from covas_inference.prompt.pipeline import _find_tool_json_spans
 
 from tests.helpers.tiny_gguf import write_tiny_llama_gguf
 
@@ -352,20 +349,21 @@ async def test_api_reasoning_effort_tools_and_rerope(tmp_path: Path) -> None:
         chat_template=_QWEN3_TEST_TEMPLATE,
         extra_tokens=_QWEN3_EXTRA_TOKENS,
     )
-    model = _native.Model.load(_native.ModelConfig(model_path=str(qwen_path), n_gpu_layers=-1))
-    ctx = _native.Context(
-        model,
-        _native.ContextConfig(n_ctx=2048, n_batch=1024, n_ubatch=256, n_seq_max=4, kv_unified=True),
+    engine = InferenceEngine.from_settings(
+        ServerSettings(
+            model_path=str(qwen_path),
+            model_alias="tiny-qwen3",
+            n_ctx=2048,
+            n_batch=1024,
+            n_ubatch=256,
+            n_seq_max=4,
+            reasoning_budget_minimal=2,
+            reasoning_budget_low=4,
+            reasoning_budget_medium=8,
+            reasoning_budget_high=16,
+        )
     )
-    engine = InferenceEngine(
-        model=model,
-        ctx=ctx,
-        model_id="tiny-qwen3",
-        reasoning_config=ReasoningConfig(
-            budget_by_effort={"minimal": 2, "low": 4, "medium": 8, "high": 16}
-        ),
-    )
-    assert isinstance(engine.kv_manager, ReRopeKvCacheManager)
+    model = engine.model
     app = create_app(engine=engine)
 
     think_start_tok = model.tokenize("<think>", add_special=False, parse_special=True)[-1]
@@ -573,12 +571,21 @@ async def test_native_reasoning_effort_template_rejection(tmp_path: Path) -> Non
         chat_template=_EFFORT_TEST_TEMPLATE,
         extra_tokens=[("<think>", 1), ("</think>", 1)],
     )
-    model = _native.Model.load(_native.ModelConfig(model_path=str(eff_path), n_gpu_layers=-1))
-    ctx = _native.Context(
-        model,
-        _native.ContextConfig(n_ctx=256, n_batch=64, n_ubatch=32, n_seq_max=2),
+    engine = InferenceEngine.from_settings(
+        ServerSettings(
+            model_path=str(eff_path),
+            model_alias="tiny-effort",
+            n_ctx=256,
+            n_batch=64,
+            n_ubatch=32,
+            n_seq_max=2,
+            reasoning_budget_minimal=2,
+            reasoning_budget_low=4,
+            reasoning_budget_medium=8,
+            reasoning_budget_high=16,
+        )
     )
-    engine = InferenceEngine(model=model, ctx=ctx, model_id="tiny-effort")
+    model = engine.model
     app = create_app(engine=engine)
     try:
         caps = model.chat_template_caps()
@@ -662,7 +669,7 @@ def _make_tool(name: str, desc: str) -> dict[str, object]:
     }
 
 
-def test_find_tool_json_spans_ignores_system_example_and_handles_nesting() -> None:
+def test_find_tool_json_spans_ignores_system_example_and_handles_nesting(tmp_path: Path) -> None:
     tool_a = (
         '{"type":"function","function":{"name":"alpha","description":"ex",'
         '"parameters":{"type":"object","properties":{"nested":{"type":"string"}}}}}'
@@ -676,12 +683,17 @@ def test_find_tool_json_spans_ignores_system_example_and_handles_nesting() -> No
         f"<|im_start|>system\nExample: {tool_a} and later {tool_b}\n"
         f"<tools>\n{tool_a}\n{tool_b}\n</tools><|im_end|>\n"
     )
-    spans = _find_tool_json_spans(sample, ["alpha", "beta"])
-    assert spans is not None
-    assert len(spans) == 2
-    assert sample[spans[0][0] : spans[0][1]] == tool_a
-    assert sample[spans[1][0] : spans[1][1]] == tool_b
-    assert sample[: spans[0][0]].endswith("<tools>\n")
+    path = write_tiny_llama_gguf(tmp_path / "decoys.gguf", n_ctx=1024)
+    model = _native.Model.load(_native.ModelConfig(model_path=str(path), n_gpu_layers=0))
+    compiled = DefaultPromptPipeline(model).compile_chat(
+        [{"role": "system", "content": sample}],
+        tools=[json.loads(tool_a), json.loads(tool_b)],
+        custom_template="{{ messages[0].content }}",
+        add_generation_prompt=False,
+    )
+    tools = [seg.text.strip() for seg in compiled.segments if seg.role == "tool_def"]
+    assert tools == [tool_a, tool_b]
+    assert compiled.segments[0].text.endswith("<tools>\n")
 
 
 async def test_dynamic_tool_list_per_tool_rerope_caching(tmp_path: Path) -> None:
@@ -691,18 +703,21 @@ async def test_dynamic_tool_list_per_tool_rerope_caching(tmp_path: Path) -> None
         chat_template=_QWEN3_TEST_TEMPLATE,
         extra_tokens=_QWEN3_EXTRA_TOKENS,
     )
-    model = _native.Model.load(_native.ModelConfig(model_path=str(qwen_path), n_gpu_layers=-1))
-    ctx = _native.Context(
-        model,
-        _native.ContextConfig(
+    engine = InferenceEngine.from_settings(
+        ServerSettings(
+            model_path=str(qwen_path),
+            model_alias="tiny-dyntools",
             n_ctx=2048,
             n_batch=1024,
             n_ubatch=256,
             n_seq_max=4,
-            kv_unified=True,
-        ),
+            reasoning_budget_minimal=2,
+            reasoning_budget_low=4,
+            reasoning_budget_medium=8,
+            reasoning_budget_high=16,
+        )
     )
-    engine = InferenceEngine(model=model, ctx=ctx, model_id="tiny-dyntools")
+    model = engine.model
     app = create_app(engine=engine)
 
     tool_a = _make_tool("tool_alpha", "Read aircraft telemetry")
@@ -719,7 +734,7 @@ async def test_dynamic_tool_list_per_tool_rerope_caching(tmp_path: Path) -> None
     u2 = {"role": "user", "content": "Status update please"}
 
     # Verify raw segment layout first via pipeline
-    c0 = engine.prompt_pipeline.compile_chat(
+    c0 = DefaultPromptPipeline(model).compile_chat(
         [sys_msg, u1],
         tools=[tool_a, tool_b],
         enable_thinking=False,

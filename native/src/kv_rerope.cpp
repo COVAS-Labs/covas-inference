@@ -48,9 +48,9 @@ ChunkKvCacheManager::ChunkKvCacheManager(
     if (storage_ != "ram" && storage_ != "vram") {
         throw std::invalid_argument("storage must be 'ram' or 'vram'");
     }
-    if (!ctx_->kv_unified() || ctx_->n_seq_max() < 2) {
-        throw std::runtime_error("ReRopeKvCacheManager requires kv_unified=true and n_seq_max>=2");
-    }
+    if (max_tokens_per_chunk_ < 0) throw std::invalid_argument("max_tokens_per_chunk must be >= 0");
+    if (!ctx_->kv_unified()) throw std::invalid_argument("ReRopeKvCacheManager requires kv_unified=True");
+    if (ctx_->n_seq_max() < 2) throw std::invalid_argument("ReRopeKvCacheManager requires n_seq_max >= 2");
     const ModelInfo info = ctx_->model()->info();
     if (!hybrid && (info.is_recurrent || info.is_hybrid)) {
         throw std::runtime_error("ReRopeKvCacheManager does not support recurrent or hybrid models");
@@ -447,6 +447,7 @@ PrefillResult ReRopeKvCacheManager::prefill(
                 hit->blob ? hit->blob->size_bytes() : 0,
                 r_ms,
                 false,
+                hit->usage.first_inserted_at, hit->usage.last_used_at,
             });
         } else {
             if (pending_tokens.empty()) {
@@ -627,6 +628,9 @@ FinalizeResult ChunkKvCacheManager::finalize_request(
         ++fin.stored_entries;
         fin.stored_bytes += size;
         if (!entry.is_checkpoint()) {
+            fin.stored_blocks.emplace(key, FinalizeResult::StoredBlock{
+                size, entry.usage.first_inserted_at, entry.usage.last_used_at
+            });
             stored_items.push_back(json{
                 {"id", id},
                 {"task_hash", result.task_hash},
@@ -707,7 +711,9 @@ PruneResult ChunkKvCacheManager::make_room(
     // checkpoint that cannot fit leaves room for smaller, lower-ranked chunks.
     uint64_t incoming_bytes = 0;
     for (const auto& entry : pending) incoming_bytes += entry.blob->size_bytes();
-    if ((bytes && size + incoming_bytes > *bytes) || (entries && count + pending.size() > *entries)) {
+    const bool over_budget = (bytes && size + incoming_bytes > *bytes) ||
+                             (entries && count + pending.size() > *entries);
+    if (over_budget) {
         struct Candidate {
             double score;
             std::string task;
@@ -761,7 +767,7 @@ PruneResult ChunkKvCacheManager::make_room(
     res.remaining_entries = static_cast<int32_t>(count);
     res.remaining_bytes = size;
     res.pressure_after = pressure_for(count, size, pruning_.max_bytes, pruning_.max_entries);
-    res.prune_ms = elapsed_ms(start);
+    if (over_budget) res.prune_ms = elapsed_ms(start);
     return res;
 }
 
@@ -779,7 +785,14 @@ void ChunkKvCacheManager::clear(std::optional<int32_t> seq_id, const std::string
     }
 }
 
+bool ChunkKvCacheManager::move_block(const std::string& task_hash, const std::string& msg_hash,
+                                      const std::string& storage, int32_t staging_seq_id) {
+    auto& blob = tasks_.at(task_hash).at(msg_hash).blob;
+    return blob->move_to(storage, *ctx_, staging_seq_id);
+}
+
 std::string ChunkKvCacheManager::stats_json() const {
+    const double now = now_mono_s();
     auto [tot_e, tot_b] = total_usage();
     uint64_t checkpoint_bytes = 0;
     json checkpoints = json::array();
@@ -815,6 +828,10 @@ std::string ChunkKvCacheManager::stats_json() const {
                     {"storage", e.blob ? e.blob->storage() : "ram"},
                     {"reuse_count", e.usage.reuse_count},
                     {"pinned", false},
+                    {"base_pos", e.base_pos},
+                    {"first_inserted_at", e.usage.first_inserted_at},
+                    {"last_used_at", e.usage.last_used_at},
+                    {"retention_score", e.usage.score(pruning_, access_seq_, now)},
                     {"insert_order", e.insert_order},
                 },
             });

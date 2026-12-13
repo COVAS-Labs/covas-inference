@@ -70,7 +70,7 @@ if(COVAS_BUILD_PYTHON)
     list(APPEND CMAKE_PREFIX_PATH "${nanobind_DIR}")
     find_package(nanobind CONFIG REQUIRED)
 
-    nanobind_add_module(_native NB_STATIC bindings/module.cpp)
+    nanobind_add_module(_native NB_STATIC bindings/module.cpp bindings/cache.cpp)
     target_link_libraries(_native PRIVATE covas_native)
 
     if(APPLE)

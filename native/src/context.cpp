@@ -463,6 +463,16 @@ bool StateBlob::empty() const noexcept {
     return dev_ == nullptr && host_bytes_.empty();
 }
 
+bool StateBlob::move_to(const std::string& storage, Context& ctx, int32_t staging_seq_id) {
+    if (storage == "ram") return to_ram();
+    if (storage != "vram") throw std::invalid_argument("Invalid storage");
+    if (staging_seq_id >= 0 && (staging_seq_id >= static_cast<int32_t>(ctx.n_seq_max()) ||
+        !ctx.kv_seq_bounds(staging_seq_id).empty)) {
+        throw std::invalid_argument("staging_seq_id must reference an empty sequence");
+    }
+    return to_vram(&ctx, staging_seq_id);
+}
+
 bool StateBlob::to_ram() {
     if (dev_ != nullptr) {
         return llama_state_device_to_host(dev_);

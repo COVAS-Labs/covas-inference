@@ -327,9 +327,18 @@ KvCacheSizingRecommendation recommend_kv_cache_bytes(
     int32_t checkpoints_per_task,
     const KvMemoryProfile* precomputed_profile
 ) {
+    return size_kv_cache(precomputed_profile ? *precomputed_profile : probe_kv_memory_profile(ctx),
+                         storage, target_ctx_multiplier, expected_active_tasks, checkpoints_per_task);
+}
+
+KvCacheSizingRecommendation size_kv_cache(
+    const KvMemoryProfile& profile, const std::string& storage, double target_ctx_multiplier,
+    int32_t expected_active_tasks, int32_t checkpoints_per_task,
+    std::optional<uint64_t> available_ram_bytes, std::optional<uint64_t> free_vram_bytes
+) {
     KvCacheSizingRecommendation rec;
     rec.storage = storage;
-    rec.profile = precomputed_profile ? *precomputed_profile : probe_kv_memory_profile(ctx);
+    rec.profile = profile;
 
     const double mult = std::max(0.25, target_ctx_multiplier);
     rec.target_tokens = std::max<uint32_t>(
@@ -350,7 +359,7 @@ KvCacheSizingRecommendation recommend_kv_cache_bytes(
     rec.recommended_bytes = std::max<uint64_t>(min_bytes, round_up(raw_bytes, step));
 
     if (storage == "vram") {
-        const uint64_t free_vram = read_free_vram_bytes();
+        const uint64_t free_vram = free_vram_bytes ? *free_vram_bytes : read_free_vram_bytes();
         const uint64_t headroom = uint64_t{512} * kMiB;
         if (free_vram > 0) {
             const uint64_t usable = free_vram > headroom ? (free_vram - headroom) : uint64_t{0};
@@ -368,7 +377,7 @@ KvCacheSizingRecommendation recommend_kv_cache_bytes(
             rec.cap_reason = "capped to preserve VRAM headroom";
         }
     } else {
-        const uint64_t avail_ram = read_available_ram_bytes();
+        const uint64_t avail_ram = available_ram_bytes ? *available_ram_bytes : read_available_ram_bytes();
         const uint64_t max_cap = std::min<uint64_t>(uint64_t{8} * kGiB, avail_ram / uint64_t{4});
         rec.cap_bytes = std::max<uint64_t>(
             min_bytes, (max_cap / (uint64_t{64} * kMiB)) * (uint64_t{64} * kMiB)
