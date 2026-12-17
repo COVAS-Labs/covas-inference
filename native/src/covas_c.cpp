@@ -13,6 +13,7 @@
 #include "covas/engine.hpp"
 #include "covas/kv_sizing.hpp"
 #include "covas/model.hpp"
+#include "model_catalog.hpp"
 #include "nlohmann/json.hpp"
 
 struct covas_engine {
@@ -46,6 +47,10 @@ extern "C" {
 
 void covas_string_free(char* str) {
     std::free(str);
+}
+
+const char* covas_model_catalog_json(void) {
+    return covas::kEmbeddedModelProfilesJson;
 }
 
 void covas_init_backend(void) {

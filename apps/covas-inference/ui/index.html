@@ -212,6 +212,8 @@
   .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .field { margin-bottom: 8px; }
   .field label { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
+  .field .temperature-toggle { display: flex; align-items: center; gap: 6px; color: var(--text); }
+  .field .sampling-hint { font-size: 11px; color: var(--muted); line-height: 1.4; }
   .row-inline { display: flex; gap: 8px; align-items: center; }
   input[type=text], input[type=number], select {
     width: 100%; background: var(--bg); color: var(--text);
@@ -511,13 +513,26 @@
             </div>
             <div class="field">
               <label>Default Reasoning Effort</label>
-              <select id="selReasoningEffort">
+              <select id="selReasoningEffort" onchange="updateSamplingHint()">
                 <option value="none" selected>None (Fastest)</option>
                 <option value="minimal">Minimal</option>
                 <option value="low">Low</option>
                 <option value="medium">Medium</option>
                 <option value="high">High</option>
               </select>
+            </div>
+            <div class="field">
+              <label for="inpTemperature">Default temperature</label>
+              <input id="inpTemperature" type="number" min="0" max="2" step="any"
+                     placeholder="Auto" aria-describedby="samplingHint" />
+              <div class="sampling-hint" id="samplingHint"></div>
+            </div>
+            <div class="field">
+              <label class="temperature-toggle">
+                <input id="normalizeRequestedTemperature" type="checkbox" checked />
+                Normalize requested temperature
+              </label>
+              <div class="sampling-hint">Multiply the client’s temperature by the model default. Uncheck to use the client’s value directly.</div>
             </div>
             <div class="field">
               <label>GPU Layers (-1 = Full GPU)</label>
@@ -1098,7 +1113,18 @@ function renderCatalog() {
   }).join('');
 }
 
+function updateSamplingHint() {
+  const base = catalog[selectedCatalogKey]?.sampling;
+  const thinking = document.getElementById('selReasoningEffort').value !== 'none';
+  const params = thinking ? base : { ...base, ...base?.non_thinking };
+  document.getElementById('inpTemperature').placeholder = base ? 'Auto (' + params.temperature + ')' : 'Auto';
+  document.getElementById('samplingHint').textContent = base
+    ? 'Top P ' + params.top_p + ' · Top K ' + (params.top_k || 'off') + ' · Min P ' + params.min_p
+    : 'Uses server defaults for uncatalogued models.';
+}
+
 function recalcEstimates() {
+  updateSamplingHint();
   const p = activeProfile;
   if (!p) return;
 
@@ -1406,6 +1432,8 @@ async function startServer() {
     return;
   }
   const mb = parseCacheBudgetMb();
+  const temperature = document.getElementById('inpTemperature');
+  if (!temperature.reportValidity()) return;
   const effort = document.getElementById('selReasoningEffort').value;
   const isCpu = selectedDeviceName === 'cpu';
   const ubatch = Math.max(32, parseInt(document.getElementById('inpUbatch')?.value || '512', 10) || 512);
@@ -1423,6 +1451,8 @@ async function startServer() {
     n_gpu_layers: isCpu ? 0 : parseInt(document.getElementById('inpGpuLayers').value, 10),
     default_enable_thinking: effort !== 'none',
     default_reasoning_effort: effort,
+    normalize_requested_temperature: document.getElementById('normalizeRequestedTemperature').checked,
+    default_temperature: temperature.value === '' ? undefined : temperature.valueAsNumber,
   };
   if (mb === 0) {
     cfg.kv_cache_enabled = false;

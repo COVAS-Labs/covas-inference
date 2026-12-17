@@ -10,6 +10,7 @@
 
 #include "covas/backend.hpp"
 #include "covas/sampler.hpp"
+#include "model_catalog.hpp"
 #include "nlohmann/json.hpp"
 
 namespace covas {
@@ -17,6 +18,13 @@ namespace {
 
 using json = nlohmann::json;
 using steady_clock_t = std::chrono::steady_clock;
+
+const json& catalog_entry(const std::string& filename) {
+    static const json models = json::parse(kEmbeddedModelProfilesJson).at("models");
+    static const json empty = json::object();
+    const auto it = models.find(filename);
+    return it == models.end() ? empty : *it;
+}
 
 double elapsed_ms(steady_clock_t::time_point t0) {
     return std::chrono::duration<double, std::milli>(steady_clock_t::now() - t0).count();
@@ -157,6 +165,16 @@ std::string reasoning_effort(const json& req, const EngineConfig& config) {
         ? req["reasoning_effort"].get<std::string>() : config.default_reasoning_effort;
 }
 
+bool thinking_enabled(const json& req, const EngineConfig& config) {
+    if (req.contains("enable_thinking") && req["enable_thinking"].is_boolean())
+        return req["enable_thinking"].get<bool>();
+    const auto kwargs = req.find("chat_template_kwargs");
+    if (kwargs != req.end() && kwargs->contains("enable_thinking") && (*kwargs)["enable_thinking"].is_boolean())
+        return (*kwargs)["enable_thinking"].get<bool>();
+    const auto effort = reasoning_effort(req, config);
+    return effort.empty() ? config.default_enable_thinking : effort != "none" && effort != "off";
+}
+
 ChatSessionConfig parse_chat_config(const json& req, const EngineConfig& config) {
     ChatSessionConfig scfg;
     scfg.messages = parse_messages(req.value("messages", json::array()));
@@ -183,19 +201,9 @@ ChatSessionConfig parse_chat_config(const json& req, const EngineConfig& config)
     }
     scfg.parallel_tool_calls = req.value("parallel_tool_calls", true);
     scfg.add_generation_prompt = req.value("add_generation_prompt", true);
-    const auto effort = reasoning_effort(req, config);
-    if (req.contains("enable_thinking") && req["enable_thinking"].is_boolean()) {
-        scfg.enable_thinking = req["enable_thinking"].get<bool>();
-    } else if (effort == "none" || effort == "off") {
-        scfg.enable_thinking = false;
-    } else if (!effort.empty()) {
-        scfg.enable_thinking = true;
-    } else {
-        scfg.enable_thinking = config.default_enable_thinking;
-        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
-            scfg.enable_thinking = req["chat_template_kwargs"].value("enable_thinking", scfg.enable_thinking);
-        }
-    }
+    scfg.enable_thinking = thinking_enabled(req, config);
+    // llama.cpp merges extra template variables last. Keep the sampler and template in sync.
+    scfg.chat_template_kwargs.erase("enable_thinking");
     scfg.reasoning_format = req.value("reasoning_format", config.default_reasoning_format);
     if (req.contains("chat_template") && req["chat_template"].is_string()) {
         scfg.custom_template = req["chat_template"].get<std::string>();
@@ -215,15 +223,16 @@ ChatSessionConfig parse_chat_config(const json& req, const EngineConfig& config)
     return scfg;
 }
 
-SamplerConfig parse_sampler_config(const json& req) {
-    SamplerConfig s;
+SamplerConfig parse_sampler_config(const json& req, SamplerConfig s = {}, bool normalize = false) {
     s.typical_p = req.value("typical_p", s.typical_p);
     s.penalty_last_n = req.value("penalty_last_n", s.penalty_last_n);
     if (req.contains("seed") && req["seed"].is_number_integer()) {
         s.seed = req["seed"].get<uint32_t>();
     }
     if (req.contains("temperature") && req["temperature"].is_number()) {
-        s.temperature = req["temperature"].get<float>();
+        const float requested = req["temperature"].get<float>();
+        if (requested < 0) throw std::invalid_argument("temperature must be >= 0");
+        s.temperature = normalize ? requested * s.temperature : requested;
     }
     if (req.contains("top_k") && req["top_k"].is_number_integer()) {
         s.top_k = req["top_k"].get<int32_t>();
@@ -236,6 +245,8 @@ SamplerConfig parse_sampler_config(const json& req) {
     }
     if (req.contains("repeat_penalty") && req["repeat_penalty"].is_number()) {
         s.repeat_penalty = req["repeat_penalty"].get<float>();
+    } else if (req.contains("repetition_penalty") && req["repetition_penalty"].is_number()) {
+        s.repeat_penalty = req["repetition_penalty"].get<float>();
     }
     if (req.contains("frequency_penalty") && req["frequency_penalty"].is_number()) {
         s.frequency_penalty = req["frequency_penalty"].get<float>();
@@ -257,6 +268,15 @@ SamplerConfig parse_sampler_config(const json& req) {
         s.grammar_root = req["grammar_root"].get<std::string>();
     }
     return s;
+}
+
+json sampling_json(const SamplerConfig& s) {
+    return {
+        {"temperature", s.temperature}, {"top_p", s.top_p}, {"top_k", s.top_k},
+        {"min_p", s.min_p}, {"typical_p", s.typical_p}, {"penalty_last_n", s.penalty_last_n},
+        {"repeat_penalty", s.repeat_penalty}, {"presence_penalty", s.presence_penalty},
+        {"frequency_penalty", s.frequency_penalty},
+    };
 }
 
 /// Sanitize arbitrary bytes into valid UTF-8 (replacing incomplete/invalid sequences with U+FFFD).
@@ -503,6 +523,18 @@ NativeEngine::NativeEngine(const EngineConfig& config) : config_(config) {
     filename_ = p.filename().string();
     model_id_ = config_.model_alias.empty() ? p.stem().string() : config_.model_alias;
 
+    const auto& entry = catalog_entry(filename_);
+    const auto sampling = entry.value("sampling", json::object());
+    thinking_defaults_ = parse_sampler_config(sampling);
+    non_thinking_defaults_ = parse_sampler_config(
+        sampling.value("non_thinking", json::object()), thinking_defaults_);
+    if (config_.default_temperature) {
+        const auto temperature = *config_.default_temperature;
+        if (!(temperature >= 0 && temperature <= 2))
+            throw std::invalid_argument("default_temperature must be between 0 and 2");
+        thinking_defaults_.temperature = non_thinking_defaults_.temperature = temperature;
+    }
+
     const bool cpu_only = (config_.device == "cpu" || config_.device == "CPU");
     if (cpu_only) {
         config_.n_gpu_layers = 0;
@@ -609,9 +641,16 @@ NativeEngine::NativeEngine(const EngineConfig& config) : config_(config) {
 }
 
 std::shared_ptr<NativeEngine> NativeEngine::from_json(const std::string& config_json) {
-    const auto j = json::parse(config_json);
+    auto j = json::parse(config_json);
     EngineConfig cfg;
     cfg.model_path = j.at("model_path").get<std::string>();
+    const auto& entry = catalog_entry(std::filesystem::path(cfg.model_path).filename().string());
+    for (const auto* key : {"chat_template_patches", "split_tokens"}) {
+        if (!j.contains(key) && entry.contains(key)) j[key] = entry[key];
+    }
+    if (j.contains("default_temperature") && !j["default_temperature"].is_null())
+        cfg.default_temperature = j["default_temperature"].get<float>();
+    cfg.normalize_requested_temperature = j.value("normalize_requested_temperature", true);
     if (j.contains("model_alias") && j["model_alias"].is_string()) cfg.model_alias = j["model_alias"];
     if (j.contains("n_gpu_layers")) cfg.n_gpu_layers = j["n_gpu_layers"];
     if (j.contains("main_gpu")) cfg.main_gpu = j["main_gpu"];
@@ -758,7 +797,8 @@ std::string NativeEngine::chat_json(
     const double compile_ms = elapsed_ms(t_req0);
     auto pre = kv_->prefill(compiled, seq_id, use_cache, cancel_flag, on_event);
 
-    SamplerConfig samp_cfg = parse_sampler_config(req);
+    SamplerConfig samp_cfg = parse_sampler_config(req,
+        scfg.enable_thinking ? thinking_defaults_ : non_thinking_defaults_, config_.normalize_requested_temperature);
     int32_t r_budget = template_effort ? -1 : resolve_reasoning_budget(effort, scfg.enable_thinking);
     if (req.contains("reasoning_budget") && req["reasoning_budget"].is_number_integer()) {
         r_budget = req["reasoning_budget"].get<int32_t>();
@@ -979,6 +1019,7 @@ std::string NativeEngine::chat_json(
             {"prompt_tokens_details", {{"cached_tokens", pre.cached_tokens}}},
         }},
     };
+    out_json["sampling"] = sampling_json(samp_cfg);
     add_telemetry(out_json, pre, fin, compile_ms, ttfb_ms, gen_ms, n_gen, elapsed_ms(t_req0));
     logprobs.finish(out_json);
     return out_json.dump();
@@ -1001,7 +1042,10 @@ std::string NativeEngine::complete_json(
     const double compile_ms = elapsed_ms(t_req0);
     auto pre = kv_->prefill(compiled, seq_id, use_cache, cancel_flag, on_event);
 
-    Sampler sampler(model_, parse_sampler_config(req), nullptr);
+    const auto samp_cfg = parse_sampler_config(req,
+        thinking_enabled(req, config_) ? thinking_defaults_ : non_thinking_defaults_,
+        config_.normalize_requested_temperature);
+    Sampler sampler(model_, samp_cfg, nullptr);
     const auto stops = parse_stops(req);
 
     std::string finish_reason = pre.aborted ? "cancelled" : "length";
@@ -1094,6 +1138,7 @@ std::string NativeEngine::complete_json(
             {"prompt_tokens_details", {{"cached_tokens", pre.cached_tokens}}},
         }},
     };
+    out_json["sampling"] = sampling_json(samp_cfg);
     add_telemetry(out_json, pre, fin, compile_ms, ttfb_ms, gen_ms, n_gen, elapsed_ms(t_req0));
     logprobs.finish(out_json);
     return out_json.dump();
@@ -1122,7 +1167,13 @@ std::string NativeEngine::model_info_json() const {
 }
 
 std::string NativeEngine::profile_json() const {
-    return kv_memory_profile_to_json(profile_, filename_);
+    auto profile = json::parse(kv_memory_profile_to_json(profile_, filename_));
+    const bool thinking = thinking_enabled(json::object(), config_);
+    profile["sampling"] = sampling_json(thinking ? thinking_defaults_ : non_thinking_defaults_);
+    profile["normalize_requested_temperature"] = config_.normalize_requested_temperature;
+    const auto& entry = catalog_entry(filename_);
+    if (entry.contains("sampling_sources")) profile["sampling_sources"] = entry["sampling_sources"];
+    return profile.dump();
 }
 
 void NativeEngine::refresh_kv_snapshot_locked() const {

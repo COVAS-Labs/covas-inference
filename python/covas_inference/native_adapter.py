@@ -55,15 +55,15 @@ class GenerationRequest:
     messages: list[dict[str, Any]] | None = None
     prompt: str | None = None
     max_tokens: int = 512
-    temperature: float = 0.7
-    top_k: int = 40
-    top_p: float = 0.95
-    min_p: float = 0.05
-    typical_p: float = 1.0
-    repeat_penalty: float = 1.0
-    frequency_penalty: float = 0.0
-    presence_penalty: float = 0.0
-    penalty_last_n: int = 64
+    temperature: float | None = None
+    top_k: int | None = None
+    top_p: float | None = None
+    min_p: float | None = None
+    typical_p: float | None = None
+    repeat_penalty: float | None = None
+    frequency_penalty: float | None = None
+    presence_penalty: float | None = None
+    penalty_last_n: int | None = None
     seed: int | None = None
     stop: list[str] = field(default_factory=list)
     logit_bias: dict[int, float] = field(default_factory=dict)
@@ -164,21 +164,6 @@ class NativeEngineAdapter:
             exclude={"host", "port", "cors_origins", "log_level", "llama_log_level"},
             exclude_none=True,
         )
-        # Auto-apply catalog chat_template_patches and split_tokens for known models
-        try:
-            from pathlib import Path
-
-            catalog_path = Path(__file__).resolve().parent / "data" / "model_profiles.json"
-            if catalog_path.is_file():
-                cat = json.loads(catalog_path.read_text(encoding="utf-8"))
-                entry = (cat.get("models") or {}).get(Path(settings.model_path).name)
-                if isinstance(entry, dict):
-                    if entry.get("chat_template_patches"):
-                        cfg["chat_template_patches"] = entry["chat_template_patches"]
-                    if entry.get("split_tokens"):
-                        cfg["split_tokens"] = entry["split_tokens"]
-        except Exception:
-            pass
         return cls(_native.NativeEngine.from_json(json.dumps(cfg)))
 
     def _emit_native_event(self, ev_json: str) -> None:
@@ -193,19 +178,24 @@ class NativeEngineAdapter:
     def _build_request_dict(req: GenerationRequest) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "max_tokens": req.max_tokens,
-            "temperature": req.temperature,
-            "top_k": req.top_k,
-            "top_p": req.top_p,
-            "min_p": req.min_p,
-            "typical_p": req.typical_p,
-            "penalty_last_n": req.penalty_last_n,
             "grammar_root": req.grammar_root,
-            "repeat_penalty": req.repeat_penalty,
-            "frequency_penalty": req.frequency_penalty,
-            "presence_penalty": req.presence_penalty,
             "seq_id": req.seq_id,
             "use_cache": req.cache_prompt,
         }
+        for name in (
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "typical_p",
+            "repeat_penalty",
+            "frequency_penalty",
+            "presence_penalty",
+            "penalty_last_n",
+        ):
+            value = getattr(req, name)
+            if value is not None:
+                payload[name] = value
         if req.seed is not None:
             payload["seed"] = req.seed
         if req.stop:

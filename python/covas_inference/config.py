@@ -52,6 +52,8 @@ class ServerSettings(BaseSettings):
     kv_cache_pin_task_root: bool = False
 
     chat_template: str = ""
+    default_temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    normalize_requested_temperature: bool = True
     default_max_tokens: int = 512
     default_reasoning_format: Literal["auto", "none", "deepseek", "deepseek-legacy"] = "auto"
     default_enable_thinking: bool = True

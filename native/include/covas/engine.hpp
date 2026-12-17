@@ -60,6 +60,8 @@ struct EngineConfig {
     std::string chat_template;
     std::vector<TemplatePatch> chat_template_patches;
     std::vector<std::string> split_tokens;
+    std::optional<float> default_temperature; // unset uses the model's sampling profile
+    bool normalize_requested_temperature = true;
     int32_t default_max_tokens = 512;
     bool default_enable_thinking = true;
     std::string default_reasoning_effort;
@@ -120,6 +122,8 @@ private:
     void refresh_kv_snapshot_locked() const;
 
     EngineConfig config_;
+    SamplerConfig thinking_defaults_;
+    SamplerConfig non_thinking_defaults_;
     std::string model_id_;
     std::string filename_;
     std::shared_ptr<Model> model_;

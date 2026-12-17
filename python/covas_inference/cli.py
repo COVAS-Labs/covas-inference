@@ -159,6 +159,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--chat-template", help="Override chat template name/Jinja string")
     parser.add_argument(
+        "--default-temperature",
+        type=float,
+        help="Override the model temperature (0 to 2)",
+    )
+    parser.add_argument(
+        "--normalize-requested-temperature",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Multiply the requested temperature by the model default (enabled by default)",
+    )
+    parser.add_argument(
         "--reasoning-format",
         dest="default_reasoning_format",
         choices=["auto", "none", "deepseek", "deepseek-legacy"],

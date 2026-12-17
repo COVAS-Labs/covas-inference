@@ -2,7 +2,6 @@ option(COVAS_APP_WEBVIEW "Enable native desktop WebView window (webview/webview)
 
 set(_embed_hdr "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_assets.hpp")
 set(_html_src "${CMAKE_CURRENT_SOURCE_DIR}/ui/index.html")
-set(_profiles_src "${CMAKE_SOURCE_DIR}/python/covas_inference/data/model_profiles.json")
 set(_icon_src "${CMAKE_CURRENT_SOURCE_DIR}/assets/icon.png")
 
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -10,12 +9,11 @@ add_custom_command(
     OUTPUT "${_embed_hdr}"
     COMMAND ${CMAKE_COMMAND}
         -DHTML_INPUT=${_html_src}
-        -DPROFILES_INPUT=${_profiles_src}
         -DICON_INPUT=${_icon_src}
         -DHEADER_OUTPUT=${_embed_hdr}
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_assets.cmake"
-    DEPENDS "${_html_src}" "${_profiles_src}" "${_icon_src}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_assets.cmake"
-    COMMENT "Embedding covas-inference WebUI, model_profiles.json, and icon.png"
+        -P "${CMAKE_SOURCE_DIR}/cmake/embed_assets.cmake"
+    DEPENDS "${_html_src}" "${_icon_src}" "${CMAKE_SOURCE_DIR}/cmake/embed_assets.cmake"
+    COMMENT "Embedding covas-inference WebUI and icon.png"
 )
 
 set(_app_platform_sources "")

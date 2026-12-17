@@ -35,6 +35,9 @@ COVAS_C_API void covas_init_backend(void);
 /// Set native log level: 0=error, 1=warn, 2=info, 3=debug.
 COVAS_C_API void covas_set_log_level(int32_t level);
 
+/// Embedded catalog JSON. The returned pointer is static and must not be freed.
+COVAS_C_API const char* covas_model_catalog_json(void);
+
 /// Return JSON describing available backends and GPU/CPU devices. Caller must `covas_string_free`.
 COVAS_C_API char* covas_backend_info_json(void);
 

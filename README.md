@@ -63,10 +63,21 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
       {"role": "system", "content": "You are concise."},
       {"role": "user", "content": "Hello!"}
     ],
-    "temperature": 0.7,
     "stream": false
   }'
 ```
+
+### Sampling defaults
+
+Both servers match the GGUF filename against the [model catalog](python/covas_inference/data/model_profiles.json). Each entry includes its sampling parameters and source links. Rebuild the native engine after editing the catalog. See `GET /v1/models/profile` for the loaded model’s startup values.
+
+- Qwen3 and Qwen3.5 use the general-purpose settings for the active thinking mode. The `non_thinking` block overrides only the listed fields. Raw text completions use the startup mode.
+- Gemma 4 and Nemotron Bolt use temperature 1, top-p 0.95 and top-k 64. Ministral 3 Instruct uses temperature 0.1. Its model cards give no specific top-p or top-k targets, so both filters are disabled. The catalog disables min-p unless explicitly requested.
+- Unknown filenames keep the engine defaults, including temperature 0.7, top-p 0.95, top-k 40 and min-p 0.05. Model aliases do not affect lookup.
+
+**Normalize requested temperature** is on by default for chat and text completions. Omit `temperature` or send `1` to use the model default. Sending `0.5` with a default of `0.7` produces `0.35`. Zero selects greedy decoding. Other sampling fields override the corresponding default individually.
+
+To set one base temperature for both modes, enter **Default temperature** in advanced setup or pass `--default-temperature` at startup. To use client temperatures directly, uncheck **Normalize requested temperature** or pass `--no-normalize-requested-temperature`. The Python server also accepts `COVAS_DEFAULT_TEMPERATURE` and `COVAS_NORMALIZE_REQUESTED_TEMPERATURE=false`.
 
 ### Endpoints
 

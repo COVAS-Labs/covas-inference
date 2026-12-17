@@ -1,4 +1,16 @@
+set(_catalog_src "${CMAKE_SOURCE_DIR}/python/covas_inference/data/model_profiles.json")
+set(_catalog_hdr "${CMAKE_CURRENT_BINARY_DIR}/generated/model_catalog.hpp")
+add_custom_command(
+    OUTPUT "${_catalog_hdr}"
+    COMMAND ${CMAKE_COMMAND} -DPROFILES_INPUT=${_catalog_src} -DHEADER_OUTPUT=${_catalog_hdr}
+            -P "${CMAKE_SOURCE_DIR}/cmake/embed_assets.cmake"
+    DEPENDS "${_catalog_src}" "${CMAKE_SOURCE_DIR}/cmake/embed_assets.cmake"
+    COMMENT "Embedding the native model catalog"
+    VERBATIM
+)
+
 add_library(covas_native
+    "${_catalog_hdr}"
     src/backend.cpp
     src/model.cpp
     src/context.cpp
@@ -21,6 +33,7 @@ target_include_directories(covas_native
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
     PRIVATE
+        ${CMAKE_CURRENT_BINARY_DIR}/generated
         ${CMAKE_SOURCE_DIR}/third_party/llama.cpp/src
         ${CMAKE_SOURCE_DIR}/third_party/llama.cpp/vendor
 )

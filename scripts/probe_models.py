@@ -106,7 +106,8 @@ def main() -> int:
             entry["url"] = f"https://huggingface.co/{hf_repo}/resolve/main/{path.name}"
         elif "url" in prev:
             entry["url"] = prev["url"]
-        catalog["models"][path.name] = entry
+        # Refresh measured fields while preserving curated sampling and template metadata.
+        catalog["models"][path.name] = {**prev, **entry}
         print(
             f"Probed {path.name}: arch={entry['architecture']} "
             f"params={entry['n_params']/1e9:.2f}B weights={entry['weights_bytes']/1e9:.2f}GB "

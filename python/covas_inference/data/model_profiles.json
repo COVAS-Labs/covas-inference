@@ -34,7 +34,22 @@
       "decay_curve": {},
       "filename": "Qwen3-4B-Q4_K_M.gguf",
       "hf_repo": "Qwen/Qwen3-4B-GGUF",
-      "url": "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
+      "url": "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+      "sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0,
+        "non_thinking": {
+          "temperature": 0.7,
+          "top_p": 0.8
+        }
+      },
+      "sampling_sources": [
+        "https://huggingface.co/Qwen/Qwen3-4B#best-practices"
+      ]
     },
     "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf": {
       "architecture": "gemma4",
@@ -69,7 +84,16 @@
       "decay_curve": {},
       "filename": "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf",
       "hf_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
-      "url": "https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF/resolve/main/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf"
+      "url": "https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF/resolve/main/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf",
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0
+      },
+      "sampling_sources": [
+        "https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-unquantized/blob/main/generation_config.json"
+      ]
     },
     "gemma-4-E2B-it-Q4_K_M.gguf": {
       "architecture": "gemma4",
@@ -104,7 +128,16 @@
       "decay_curve": {},
       "filename": "gemma-4-E2B-it-Q4_K_M.gguf",
       "hf_repo": "unsloth/gemma-4-E2B-it-GGUF",
-      "url": "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf"
+      "url": "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf",
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0
+      },
+      "sampling_sources": [
+        "https://huggingface.co/google/gemma-4-E2B-it#1-sampling-parameters"
+      ]
     },
     "gemma-4-E4B-it-Q4_K_M.gguf": {
       "architecture": "gemma4",
@@ -139,7 +172,16 @@
       "decay_curve": {},
       "filename": "gemma-4-E4B-it-Q4_K_M.gguf",
       "hf_repo": "unsloth/gemma-4-E4B-it-GGUF",
-      "url": "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf"
+      "url": "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf",
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0
+      },
+      "sampling_sources": [
+        "https://huggingface.co/google/gemma-4-E4B-it#1-sampling-parameters"
+      ]
     },
     "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf": {
       "architecture": "gemma4",
@@ -174,7 +216,17 @@
       "decay_curve": {},
       "filename": "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf",
       "hf_repo": "unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF",
-      "url": "https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF/resolve/main/NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf"
+      "url": "https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF/resolve/main/NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf",
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0
+      },
+      "sampling_sources": [
+        "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+        "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16/blob/main/generation_config.json"
+      ]
     },
     "Qwen3.5-9B-UD-Q4_K_XL.gguf": {
       "architecture": "qwen35",
@@ -216,7 +268,22 @@
       },
       "filename": "Qwen3.5-9B-UD-Q4_K_XL.gguf",
       "hf_repo": "unsloth/Qwen3.5-9B-GGUF",
-      "url": "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-UD-Q4_K_XL.gguf"
+      "url": "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-UD-Q4_K_XL.gguf",
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 1.5,
+        "repeat_penalty": 1.0,
+        "non_thinking": {
+          "temperature": 0.7,
+          "top_p": 0.8
+        }
+      },
+      "sampling_sources": [
+        "https://huggingface.co/Qwen/Qwen3.5-9B#best-practices"
+      ]
     },
     "Qwen3.5-4B-UD-Q4_K_XL.gguf": {
       "architecture": "qwen35",
@@ -258,7 +325,22 @@
       },
       "filename": "Qwen3.5-4B-UD-Q4_K_XL.gguf",
       "hf_repo": "unsloth/Qwen3.5-4B-GGUF",
-      "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-UD-Q4_K_XL.gguf"
+      "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-UD-Q4_K_XL.gguf",
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 1.5,
+        "repeat_penalty": 1.0,
+        "non_thinking": {
+          "temperature": 0.7,
+          "top_p": 0.8
+        }
+      },
+      "sampling_sources": [
+        "https://huggingface.co/Qwen/Qwen3.5-4B#best-practices"
+      ]
     },
     "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf": {
       "architecture": "mistral3",
@@ -306,7 +388,17 @@
       ],
       "filename": "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
       "hf_repo": "unsloth/Ministral-3-3B-Instruct-2512-GGUF",
-      "url": "https://huggingface.co/unsloth/Ministral-3-3B-Instruct-2512-GGUF/resolve/main/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf"
+      "url": "https://huggingface.co/unsloth/Ministral-3-3B-Instruct-2512-GGUF/resolve/main/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+      "sampling": {
+        "temperature": 0.1,
+        "top_p": 1.0,
+        "top_k": 0,
+        "min_p": 0.0
+      },
+      "sampling_sources": [
+        "https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512",
+        "https://unsloth.ai/docs/models/tutorials/ministral-3"
+      ]
     },
     "Ministral-3-8B-Instruct-2512-Q4_K_M.gguf": {
       "architecture": "mistral3",
@@ -354,7 +446,17 @@
       ],
       "filename": "Ministral-3-8B-Instruct-2512-Q4_K_M.gguf",
       "hf_repo": "unsloth/Ministral-3-8B-Instruct-2512-GGUF",
-      "url": "https://huggingface.co/unsloth/Ministral-3-8B-Instruct-2512-GGUF/resolve/main/Ministral-3-8B-Instruct-2512-Q4_K_M.gguf"
+      "url": "https://huggingface.co/unsloth/Ministral-3-8B-Instruct-2512-GGUF/resolve/main/Ministral-3-8B-Instruct-2512-Q4_K_M.gguf",
+      "sampling": {
+        "temperature": 0.1,
+        "top_p": 1.0,
+        "top_k": 0,
+        "min_p": 0.0
+      },
+      "sampling_sources": [
+        "https://huggingface.co/mistralai/Ministral-3-8B-Instruct-2512",
+        "https://unsloth.ai/docs/models/tutorials/ministral-3"
+      ]
     },
     "Ministral-3-14B-Instruct-2512-Q4_K_M.gguf": {
       "architecture": "mistral3",
@@ -402,7 +504,17 @@
       ],
       "filename": "Ministral-3-14B-Instruct-2512-Q4_K_M.gguf",
       "hf_repo": "unsloth/Ministral-3-14B-Instruct-2512-GGUF",
-      "url": "https://huggingface.co/unsloth/Ministral-3-14B-Instruct-2512-GGUF/resolve/main/Ministral-3-14B-Instruct-2512-Q4_K_M.gguf"
+      "url": "https://huggingface.co/unsloth/Ministral-3-14B-Instruct-2512-GGUF/resolve/main/Ministral-3-14B-Instruct-2512-Q4_K_M.gguf",
+      "sampling": {
+        "temperature": 0.1,
+        "top_p": 1.0,
+        "top_k": 0,
+        "min_p": 0.0
+      },
+      "sampling_sources": [
+        "https://huggingface.co/mistralai/Ministral-3-14B-Instruct-2512",
+        "https://unsloth.ai/docs/models/tutorials/ministral-3"
+      ]
     }
   }
 }

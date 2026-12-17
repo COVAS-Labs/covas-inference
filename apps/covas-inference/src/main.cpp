@@ -3,6 +3,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -44,6 +45,8 @@ void print_usage() {
         << "  --model <path.gguf>       Auto-load model on startup\n"
         << "  --models-dir <dir>        Directory for downloaded GGUF models\n"
         << "  --n-ctx <tokens>          Context size (default: 16384)\n"
+        << "  --default-temperature <n>  Override the model temperature (0 to 2)\n"
+        << "  --no-normalize-requested-temperature  Use client temperatures directly\n"
         << "  --kv-cache-mode <mode>    auto | rerope | prefix (default: auto)\n"
         << "  --kv-cache-storage <tier> ram | vram (default: ram)\n"
         << "  --kv-cache-max-mb <mb>    Cache budget in MiB (default: auto)\n"
@@ -126,6 +129,8 @@ int main(int argc, char** argv) {
     std::string kv_mode = "auto";
     std::string kv_storage = "ram";
     double kv_max_mb = -1.0;
+    std::optional<double> default_temperature;
+    bool normalize_requested_temperature = true;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -149,6 +154,17 @@ int main(int argc, char** argv) {
             cfg.models_dir = next_val();
         } else if (arg == "--n-ctx") {
             n_ctx = std::stoi(next_val());
+        } else if (arg == "--default-temperature") {
+            const auto value = next_val();
+            char* end = nullptr;
+            const double temp = std::strtod(value.c_str(), &end);
+            if (end == value.c_str() || *end != '\0' || !(temp >= 0 && temp <= 2)) {
+                std::cerr << "--default-temperature must be between 0 and 2\n";
+                return 2;
+            }
+            default_temperature = temp;
+        } else if (arg == "--no-normalize-requested-temperature") {
+            normalize_requested_temperature = false;
         } else if (arg == "--kv-cache-mode") {
             kv_mode = next_val();
         } else if (arg == "--kv-cache-storage") {
@@ -171,7 +187,9 @@ int main(int argc, char** argv) {
             {"kv_cache_mode", kv_mode},
             {"kv_cache_storage", kv_storage},
             {"default_enable_thinking", false},
+            {"normalize_requested_temperature", normalize_requested_temperature},
         };
+        if (default_temperature) ec["default_temperature"] = *default_temperature;
         if (kv_max_mb >= 0.0) {
             ec["kv_cache_max_mb"] = kv_max_mb;
         }
